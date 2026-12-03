@@ -4956,6 +4956,7 @@ test "a V4.1 pair serves one request at a time: no per-slot state, no batched de
 
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {
     var table: abi.ModelTable = undefined;
+    table.passes = null;
     table.name = abi.Str.of("nemotron_h");
     var b: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .audio = true } } };
     const c: ModelConfig = .{ .plugin = &b, .plugin_media = true, .model_type = "nemotron_h" };
