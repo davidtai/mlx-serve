@@ -13,10 +13,10 @@ const kc = @import("../../testing/kernel_contract/root.zig");
 const gates = @import("gates.zig");
 const attn256 = @import("attn256.zig");
 const row_attn = @import("row_attn.zig");
-const lane_attn = @import("lane_attn.zig");
+const lane_attn = @import("turbonax").lane_attn;
 const kvq = @import("kv_quant_attn.zig");
-const nax = @import("nax_attention.zig");
-const int8_attn = @import("../dit/int8_attn.zig");
+const nax = @import("turbonax").nax_attention;
+const int8_attn = @import("turbonax").int8_attn;
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const kv_view = @import("kv_view.zig");
 const qsa_score = @import("kv_quant_attn.zig");
@@ -2287,7 +2287,7 @@ const qkv_registrations = .{
 
 const NAX_BK = 32;
 const NAX_THREADS = 128;
-const NAX_HEADER = kernelSource("kernels/attention/nax_tiles.metal") ++ kernelSource("kernels/attention/nax_attention.metal");
+const NAX_HEADER = @import("turbonax").nax_attention.HEADER;
 /// The masked score: f32's lowest finite value, not -Inf (a row's first fully masked blocks weigh 1 until a key
 /// shows, whose rescale then wipes them).
 const FINITE_MIN: f64 = -std.math.floatMax(f32);

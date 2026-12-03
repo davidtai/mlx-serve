@@ -8,5 +8,11 @@
         "build.zig.zon",
         "src",
     },
-    .dependencies = .{},
+    .dependencies = .{
+        // TurboNAX (the NAX GEMMs: MoE gathers, the W8A8 tile, the router and indexer GEMMs), pinned by commit and hash.
+        .turbonax = .{
+            .url = "https://github.com/davidtai/turbonax/archive/9cebeb874b840e738ee452892f11c416c8ed2e49.tar.gz",
+            .hash = "turbonax-0.1.0-1X9VxJ3XCwDX-f_M4iknzsga3OfWf2Fl4cDW8uiAozB6",
+        },
+    },
 }

@@ -4,6 +4,9 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+// TurboNAX's `sdk` (build/libs.zig `addTurboNaxModule`) reads these too.
+pub const mlx_device = @import("mlx/device.zig");
+pub const nax_host = @import("sdk/nax_host.zig");
 pub const env = @import("env.zig");
 comptime {
     _ = @import("plugins/registry_test_stubs.zig");
@@ -28,8 +31,10 @@ test {
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
+    _ = @import("sdk/quant/gguf/decoded_gather_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
+    _ = @import("sdk/blocks/attention/qkv_mpp_test.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
@@ -40,7 +45,10 @@ test {
     _ = @import("sdk/blocks/mlp/fused_activations_test.zig");
     _ = @import("sdk/blocks/moe/decode_test.zig");
     _ = @import("sdk/blocks/moe/verify_kernels_test.zig");
+    _ = @import("sdk/blocks/moe/gqmv_fp4_test.zig");
     _ = @import("sdk/quant/block_test.zig");
+    _ = @import("sdk/quant/fp4.zig");
+    _ = @import("sdk/quant/fp_encode.zig");
     _ = @import("sdk/quant/hadamard/format_test.zig");
     _ = @import("sdk/blocks/kda/gate_test.zig");
     _ = @import("sdk/blocks/attention/attn256_test.zig");
@@ -90,8 +98,8 @@ test {
     _ = @import("sdk/blocks/attention/sparse_block/select.zig");
     _ = @import("sdk/blocks/qmm/rowqmv.zig");
     _ = @import("sdk/blocks/qmm/simd_qmm.zig");
-    _ = @import("sdk/blocks/qmm/lane_qmm.zig");
-    _ = @import("sdk/blocks/attention/lane_attn.zig");
+    _ = @import("sdk/blocks/qmm/lane_qmm_test.zig");
+    _ = @import("sdk/blocks/attention/lane_attn_test.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
     _ = @import("sdk/quant/exl3/sushi_pack.zig");
@@ -102,15 +110,16 @@ test {
     _ = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
     _ = @import("sdk/blocks/attention/dec_attn.zig");
     _ = @import("sdk/blocks/conv/gated_conv_step.zig");
-    _ = @import("sdk/blocks/attention/nax_attention.zig");
+    _ = @import("sdk/blocks/attention/nax_attention_test.zig");
     _ = @import("sdk/blocks/kda/recurrence.zig");
     _ = @import("sdk/blocks/gdn/decode.zig");
     _ = @import("sdk/blocks/attention/row_attn.zig");
-    _ = @import("sdk/blocks/qmm/qmv_nax2.zig");
-    _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
-    _ = @import("sdk/blocks/qmm/qmm_int8.zig");
+    _ = @import("sdk/blocks/qmm/qmv_nax2_test.zig");
+    _ = @import("sdk/blocks/moe/turbonax_test.zig");
+    _ = @import("sdk/blocks/turbonax_f64_test.zig");
+    _ = @import("sdk/blocks/qmm/qmm_int8_test.zig");
     _ = @import("sdk/blocks/dit/w8a8.zig");
-    _ = @import("sdk/blocks/dit/int8_attn.zig");
+    _ = @import("sdk/blocks/dit/int8_attn_test.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");

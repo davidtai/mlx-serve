@@ -44,6 +44,11 @@ pub const system = @import("sdk/util/system.zig");
 /// What the GPU is (`mlx/device.zig`): its generation, whether the NAX matrix units serve (`naxAvailable`) and
 /// whether a matmul runs in TF32 (`tf32Matmul`), as the server's own kernels choose their paths.
 pub const mlx_device = @import("mlx/device.zig");
+/// What TurboNAX (the gathers of `blocks.moe.gather_qmm_nax`) takes from the kit beyond `mlx`, `mlx_device` and `log`.
+pub const nax_host = @import("sdk/nax_host.zig");
+/// TurboNAX, the NAX kernel library the kit ships (`lib/turbonax/`, pinned in mlx-serve's build.zig.zon): a plugin
+/// calls its GEMMs from here rather than pinning a second copy.
+pub const turbonax = @import("turbonax");
 /// The expert stream (`sdk/weights/streamed.zig`): routed experts read from SSD into slot rows, its residency policy and
 /// read pool, for a plugin's own bank format (`expert.stream.StreamOf` over the plugin's bank) or an MLX pack's experts
 /// as downloaded (`Streamed.openPack`). macOS only. The read pool is C a plugin compiles in (`build.zig`
@@ -113,7 +118,7 @@ pub const blocks = struct {
         pub const linear = @import("sdk/blocks/dit/linear.zig");
         pub const mixed_linear = @import("sdk/blocks/dit/mixed_linear.zig");
         pub const dit_kernels = @import("sdk/blocks/dit/dit_kernels.zig");
-        pub const int8_attn = @import("sdk/blocks/dit/int8_attn.zig");
+        pub const int8_attn = @import("turbonax").int8_attn;
         pub const w8a8 = @import("sdk/blocks/dit/w8a8.zig");
         pub const w8a8_bill = @import("sdk/blocks/dit/w8a8_bill.zig");
     };
@@ -128,11 +133,12 @@ pub const blocks = struct {
         pub const verify_qmm_nax = @import("sdk/blocks/linear/verify_qmm_nax.zig");
     };
     pub const qmm = struct {
-        pub const lane_qmm = @import("sdk/blocks/qmm/lane_qmm.zig");
+        pub const lane_qmm = @import("turbonax").lane_qmm;
+        pub const lane_qmm_state = @import("sdk/blocks/qmm/lane_qmm_state.zig");
         pub const mxfp8_qmv = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
-        pub const qmm_int8 = @import("sdk/blocks/qmm/qmm_int8.zig");
+        pub const qmm_int8 = @import("turbonax").qmm_int8;
         pub const qmv2 = @import("sdk/blocks/qmm/qmv2.zig");
-        pub const qmv_nax2 = @import("sdk/blocks/qmm/qmv_nax2.zig");
+        pub const qmv_nax2 = @import("turbonax").qmv_nax2;
         pub const rowqmv = @import("sdk/blocks/qmm/rowqmv.zig");
         pub const simd_qmm = @import("sdk/blocks/qmm/simd_qmm.zig");
     };
@@ -158,9 +164,10 @@ pub const blocks = struct {
         pub const kv_quant = @import("sdk/blocks/attention/kv_quant.zig");
         pub const kv_quant_attn = @import("sdk/blocks/attention/kv_quant_attn.zig");
         pub const kv_view = @import("sdk/blocks/attention/kv_view.zig");
-        pub const lane_attn = @import("sdk/blocks/attention/lane_attn.zig");
+        pub const lane_attn = @import("turbonax").lane_attn;
         pub const masks = @import("sdk/blocks/attention/masks.zig");
-        pub const nax_attention = @import("sdk/blocks/attention/nax_attention.zig");
+        pub const nax_attention = @import("turbonax").nax_attention;
+        pub const nax_attention_state = @import("sdk/blocks/attention/nax_attention_state.zig");
         pub const row_attn = @import("sdk/blocks/attention/row_attn.zig");
         pub const sdpa = @import("sdk/blocks/attention/sdpa.zig");
     };
@@ -168,7 +175,8 @@ pub const blocks = struct {
         pub const decode = @import("sdk/blocks/moe/decode.zig");
         pub const down_reduce = @import("sdk/blocks/moe/down_reduce.zig");
         pub const experts = @import("sdk/blocks/moe/experts.zig");
-        pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
+        /// TurboNAX's gathers (build.zig.zon pins it).
+        pub const gather_qmm_nax = @import("turbonax").gather;
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");
         pub const gather_qmv_rows = @import("sdk/blocks/moe/gather_qmv_rows.zig");
         pub const moe_affine4 = @import("sdk/blocks/moe/moe_affine4.zig");

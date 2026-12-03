@@ -20,7 +20,7 @@ comptime {
     _ = @import("host/http/server.zig").launch_shared;
     _ = @import("host/registry/memory_ceiling.zig").overrides_shared;
     _ = @import("sdk/util/system.zig").return_lag_shared;
-    _ = @import("sdk/blocks/qmm/lane_qmm.zig").int8_owners_shared;
+    _ = @import("sdk/blocks/qmm/lane_qmm_state.zig").int8_owners_shared;
     _ = @import("sdk/util/system.zig").os_reserve_shared;
     _ = @import("host/registry/registry.zig").generations_shared;
     _ = @import("host/engines/refusal.zig").refused_tls;
@@ -31,7 +31,7 @@ comptime {
     _ = @import("plugins/qwen4_exp/plugin.zig").EngineCtx;
     _ = @import("plugins/qwen4_exp/plugin.zig").EngineBatch;
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig").warm_shared;
-    _ = @import("sdk/blocks/attention/nax_attention.zig").naxCli_shared;
+    _ = @import("sdk/blocks/attention/nax_attention_state.zig").naxCli_shared;
     _ = @import("sdk/blocks/attention/decode_attn_quant.zig").cli_shared;
     _ = @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared;
     _ = @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared;

@@ -11,8 +11,9 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const kc = @import("../../testing/kernel_contract/root.zig");
 const dk = @import("dit_kernels.zig");
-const ia = @import("int8_attn.zig");
+const ia = @import("turbonax").int8_attn;
 const w8 = @import("w8a8.zig");
+const tnx_w8a8 = @import("turbonax").w8a8;
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -983,10 +984,10 @@ fn rqSpec(comptime name: []const u8, known: ?spec.Known) spec.Spec {
 // ── w8a8: the int8 GEMM ──
 
 fn gemmLaunch(comptime name: [:0]const u8, comptime epi: [:0]const u8) metal.Launch {
-    return .{ .name = name, .inputs = &.{ "xq", "wq", "xs", "ws" }, .outputs = &.{"y"}, .source = w8.GEMM_BODY ++ epi, .header = w8.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+    return .{ .name = name, .inputs = &.{ "xq", "wq", "xs", "ws" }, .outputs = &.{"y"}, .source = tnx_w8a8.GEMM_BODY ++ epi, .header = tnx_w8a8.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 }
-const gemm_plain = gemmLaunch("msv_w8a8_gemm", w8.EPI_PLAIN);
-const gemm_swiglu = gemmLaunch("msv_w8a8_swiglu", w8.EPI_SWIGLU);
+const gemm_plain = gemmLaunch("msv_w8a8_gemm", tnx_w8a8.EPI_PLAIN);
+const gemm_swiglu = gemmLaunch("msv_w8a8_swiglu", tnx_w8a8.EPI_SWIGLU);
 
 const Gemm = struct {
     rig: metal.Rig,

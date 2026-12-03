@@ -84,7 +84,7 @@ SageAttention
 https://github.com/thu-ml/SageAttention
 Licensed under the Apache License, Version 2.0.
 
-The int8 attention recipe in src/sdk/blocks/dit/int8_attn.zig (Q int8 per token, K smoothed and
+The int8 attention recipe in TurboNAX's src/dit/int8_attn.zig (Q int8 per token, K smoothed and
 int8 per key block, P int8 against each block's row max, V int8 per channel)
 follows the SageAttention papers; the Metal kernels are our own.
 
@@ -120,8 +120,8 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     `mtplx/verify_kernels.py`. Their design: one threadgroup per column tile,
     split-K reduction across simdgroups, sequential per-column dequant and FMA
     chains, named-scalar codegen with literal accumulator indices.
-  * The NAX m16 tensor-ops tile for M5-class GPUs, ported from
-    `mtplx/nax_verify.py`, together with its host contract: the M-padding
+  * The NAX m16 tensor-ops tile for M5-class GPUs (its kernel now in TurboNAX's
+    `src/linear/`), ported from `mtplx/nax_verify.py`, together with its host contract: the M-padding
     dispatch, the environment gating and the availability probes.
 
 Modifications by mlx-serve: the kernels were reimplemented in Zig against
@@ -188,8 +188,8 @@ Inco Splash
 https://github.com/incoai/splash
 Licensed under the Apache License, Version 2.0.
 
-The matmul2d packed-KV attention kernel (msv_qkv_mpp in src/engines/mlx/transformer.zig)
-follows the structure of Splash's q8 attention tile
+The matmul2d packed-KV attention kernel (msv_qkv_mpp, now TurboNAX's qkv_mpp,
+launched from src/sdk/blocks/attention/kv_quant_attn.zig) follows the structure of Splash's q8 attention tile
 (runtime/metal/kernels/common/q8_attention_tile.h): per-page QK and PV through
 the MetalPerformancePrimitives tensor op with an online softmax and split-KV
 partials. Re-implemented over MLX's affine group-quantized cache.
@@ -257,11 +257,12 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     thank you Jonathan Spangler.
   * The segmented sorted NAX gather_qmm tile scan and affine matmul schedules,
     with row-mapped inputs and paired gate/up SwiGLU epilogue, ported from
-    `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92.
+    `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92. They now live in TurboNAX
+    (below), which mlx-serve pins in build.zig.zon.
   * The tensor-unit (NAX) prefill attention at q/k 192, v 128 with key-range
-    passes and the head-dim split (`src/sdk/blocks/attention/nax_attention.zig`,
-    `src/kernels/attention/nax_attention.metal`), and the NAX tile primitives
-    (`src/kernels/attention/nax_tiles.metal`), ported from `omlx/utils/nax_attention.py`
+    passes and the head-dim split (TurboNAX's `src/attention/nax_attention.zig` and
+    `nax_attention.metal`), and the NAX tile primitives (TurboNAX's
+    `src/attention/nax_tiles.metal`), ported from `omlx/utils/nax_attention.py`
     and `omlx/custom_kernels/nax_tiles.py` at 5dcfe243. Both are MLX's own
     steel NAX attention and tile code (Copyright (c) 2024-25 Apple Inc., MIT);
     the sliding-window bound is ours.
@@ -495,15 +496,21 @@ qwen4_exp/qsa_nax.py` at d6b2b92 (Apache-2.0).
 https://github.com/jundot/omlx/pull/4020
 Original mlx-serve QSA NAX implementation contributed by Nikolai V.
 
-`src/kernels/moe/gather_qmm_nax_header.metal` adapts the NAX matmul fragment and
-MMA helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
+TurboNAX's `src/gather/gather_qmm_nax_header.metal` adapts the NAX matmul fragment
+and MMA helpers from MLX's `steel/gemm/nax.h` (Copyright (c) 2025 Apple Inc., MIT
 License).
 
-`src/sdk/blocks/qmm/lane_qmm.zig`'s `PREFILL` kernel ports MLX's affine `qmm_t_nax`
+TurboNAX (https://github.com/davidtai/turbonax, Copyright (c) 2026 David Tai, MIT
+License; its oMLX parts Apache-2.0) holds the NAX GEMMs mlx-serve calls: the gathered
+MoE GEMMs (`kit.blocks.moe.gather_qmm_nax`) and the W8A8 int8 tile. mlx-serve pins it
+by URL and hash in build.zig.zon; the kit ships it as `lib/turbonax/`.
+
+TurboNAX's `src/qmm/lane_qmm.zig` (moved there from `src/sdk/blocks/qmm/lane_qmm.zig`)
+has a `PREFILL` kernel that ports MLX's affine `qmm_t_nax`
 (`quantized_nax.h`) to a tiled weight layout and inlines `steel/gemm/nax.h`
 with the headers it includes, embedded from the pinned submodule (Copyright
 (c) 2023-2025 Apple Inc., MIT License). Its int8 prefill
-(`src/kernels/qmm/lane_qmm_int8.metal`, `lane_qmm_int8_head.metal`,
+(TurboNAX's `src/qmm/lane_qmm_int8.metal`, `lane_qmm_int8_head.metal`,
 `lane_qmm_int8_quant.metal`) ports MLX's `affine_qmm_t_int_nax`,
 `QuantizedBlockLoaderInt` and `affine_quantize_rows` (`quantized_nax.h`) the
 same way.
@@ -652,11 +659,11 @@ Ported into mlx-serve:
     kernels of `rows.py` (one simdgroup per input row, MLX's qmv_fast loop).
   - `src/sdk/blocks/qmm/simd_qmm.zig`: the `simd_qmm` fixed-order matmul kernels.
   - `src/sdk/blocks/attention/row_attn.zig`: the fixed-split row attention of `row_attention`.
-  - `src/sdk/blocks/qmm/lane_qmm.zig`: the row-exact tensor-unit lane matmul of `lane_qmm.py`
-    and the 5/6/8-bit group widening of `lane_widen.py`.
+  - TurboNAX's `src/qmm/lane_qmm.zig` (pinned in build.zig.zon): the row-exact tensor-unit lane
+    matmul of `lane_qmm.py` and the 5/6/8-bit group widening of `lane_widen.py`.
   - `src/sdk/blocks/gdn/decode.zig`: the draft-tree GDN launch layout of `stream_gdn.py`.
   - `src/engines/mlx/generate.zig`: the backed context-copy rounds of the DFlash proposer.
-  - `src/sdk/blocks/attention/lane_attn.zig`: the lane/stream attention of `lane_attention.py` and
+  - TurboNAX's `src/attention/lane_attn.zig`: the lane/stream attention of `lane_attention.py` and
     `stream_attention.py`.
   - `src/engines/mlx/sampling/keyed_sample.zig`: the keyed Gumbel-max GPU sampler of
     `gpu_sampling.py` (Metal source reproduced unchanged).
@@ -903,7 +910,7 @@ and they are listed because they made that work possible.
     LoRA weights it loads (larryvrh/MiniMax-H3-Turbo-Lora, Apache-2.0) are
     downloaded at runtime and not redistributed here.
   * Layr-Labs/mlxfast-bonsai2-27b-engine (MIT), the reference for the few-row
-    2-bit tensor path in `src/sdk/blocks/qmm/qmv_nax2.zig`: its `qmm_m16_block` fragment
+    2-bit tensor path in TurboNAX's `src/qmm/qmv_nax2.zig`: its `qmm_m16_block` fragment
     coordinate mapping, the 256-k weight line loaded across a fragment quad and
     exchanged with `simd_shuffle`, the dequantize-into-the-right-operand
     arrangement, and the two-slice threadgroup reduction. Transcribed into a
@@ -915,7 +922,7 @@ and they are listed because they made that work possible.
     partial products. Transcribed into a JIT `metal_kernel` here, not shipped
     as their source.
   * Layr-Labs/mlxfast-bonsai2-27b-engine (MIT), the reference for the opt-in
-    int8 prefill in `src/sdk/blocks/qmm/qmm_int8.zig`: its register-staged prompt matmul (2-bit
+    int8 prefill in TurboNAX's `src/qmm/qmm_int8.zig`: its register-staged prompt matmul (2-bit
     codes expanded to int8 straight into the tensor op's operand, signed
     per-group activation codes quantized with the rotation) and the factored
     ternary epilogue. Written as a JIT `metal_kernel` here, not shipped as their
