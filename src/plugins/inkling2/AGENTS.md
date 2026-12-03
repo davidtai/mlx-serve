@@ -140,6 +140,11 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
 - **The draft head loads on Apple9+ only, with the kernels on** (`draftsOn`, told to the engine by `NativeDrafter.active`):
   on an M1 a few-row verify costs so much more than a step that drafted decode ran under serial, and only the kernels
   serve a verified or batched visit (`MLX_SERVE_INKLING2_FUSED=0` also batches no slots).
+- **A one-row global read of a bf16 or f16 cache from `relread_min_keys` keys runs `relread` + `relcomb`** (`relRead`):
+  a threadgroup takes a split of one KV head's keys for all its query heads, so a K/V row crosses the bus once (MLX's
+  2-pass read takes a key a SIMD step per query head). The threshold (131072) is M5 Ultra's measured crossover: below
+  it MLX's one-row read is faster, because each launch's CPU cost outweighs the bytes saved. The kernel computes its
+  keys a split from k's shape (`splitKps`), so a visit makes no array.
 - **A one-row read of a quantized cache runs off the packed words** (`layers.packedRead`: the SDK's decode kernel under a bias a
   head and the sinks, from `KV_ATTN_FUSED_MIN_TK` keys; on NAX too, where only this read takes the simdgroup-matrix kernel):
   dense, every global visit dequantized its whole cache each token (-30% at 32K). `auto` engages it from an 8192-token prompt.
@@ -205,6 +210,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   columns are disjoint, so per-slot `y + scale·(x@A)@B` on `part()` equals a merged B — no padded arrays, kernel path included.
 - **No adapter launch drafts** (`drafts_on` conjunct): the head and the adapted trunk drift apart, and a half-agreeing
   block wastes more rounds than it saves.
+- **One row's gate down projections ride `pre` and `mid`** (`foldsDown`, `MSV_INK2_DOWN`): extra threadgroups redo the row's
+  sums, stage the gate input and take 8 outputs each, so the matmul's launch leaves the chain. More rows keep the matmul:
+  each row would redo its sums in 24 more threadgroups and re-read the 1.8 MB.
 
 ## Packs and proof
 
@@ -229,7 +237,7 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   splice, a verified block's commit, batched slots against each slot alone (CPU) or reordered and re-neighboured
   (GPU), and each kernel against its chain.
 - `contract.zig`: `gated`, `state`, `relmask`, `act`, `sum`, `topk`, `gate` (its one-row arm), `prep` (its strided
-  reads), `relsplit`, `relattn_nax`, `relsplit_nax`, `relsplit_lanes` (bf16, dense and affine 4/8-bit), `relcomb`,
+  reads), `relsplit`, `relattn_nax`, `relsplit_nax`, `relsplit_lanes` (bf16, dense and affine 4/8-bit), `relcomb`, `relread`,
   `relslots`, `markov_rnn`, `markov_fold`, `markov_pick`, `markov_fold_batch`, `markov_pick_batch`,
   `markov_pick_sample`, `oproj`, `router`, `norm`, `dflash_attn`; its `rounds_contract.zig`: `accept_tree`,
   `sample_tree_mass`/`_search`/`_draw`, `dflash_conv`/`_conv_norm`/`_heads`/`_top16_shard`/`_top16_merge`/`_edges`/`_tree`;
