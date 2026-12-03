@@ -157,7 +157,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `prompt_last_row` | `bool` | `false` | A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the prefill's prompt forwards unless the request echoes prompt logprobs. |
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
-| `_` | `u30` | `0` |  |
+| `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
+| `_` | `u29` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -601,6 +602,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `top_k` | `u32` | `0` | A native drafter's `step_group`: the request's sampling filter (`top_k` 0 = disabled, `top_p` 1 = off, `min_p` 0 = off). Read them only when `size` reaches them. |
 | `top_p` | `f32` | `1.0` |  |
 | `min_p` | `f32` | `0.0` |  |
+| `adapter_id` | `u64` | `0` | The request's LoRA adapter (`--lora-module` alias, hashed at launch): a plugin that loaded the launch's adapters (`sdk/weights/lora.zig` `launchFor`) installs that adapter's refs for this forward and none of the others'. 0 = the base model as loaded (`--lora` folded at load, or no adapter). Read it only when `size` reaches it. |
 
 ### `Ablation` (extern struct)
 
@@ -878,6 +880,16 @@ A drafter the model carries in its own forward (DSpark); stages and block are `S
 | `group_width` | `?*const fn (m: *anyopaque) callconv(.c) u32` | `null` | The most slots whose rounds verify as one forward to the benefit of each on this GPU (where more slots decode, they decode plain in the batched group). Null = no limit past the plugin's own. |
 | `step_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | One complete round (draft, verify, accept and commit) for `n` requests at once, greedy or sampled (each lane reads its own sampling params and seed from `fs[k]`), writing each lane's committed block into `outs[k].round`. Null = use `step` / `verify_group` + `finish_group`. Read only when `size` reaches it. |
 
+### `PassHooks` (extern struct)
+
+A model that sizes and cuts its own prompt passes (`ModelTable.passes`) in place of the engine's chunk ladder and its cap. The engine then bills every pass with the model's `Bill.prefill_bytes`, which such a model must set.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(PassHooks)` |  |
+| `widest` | `*const fn (p: *const Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32` |  | At load: the widest prompt pass whose working set (`Bill.prefill_bytes` at that width) fits `budget` bytes, the share the engine sizes a chunk against, for a context of `context` tokens. `explicit` is the launch's `--prefill-chunk` (0 = none), `ladder` the chunk the engine's ladder pinned. 0 = no passes of its own on this load: the ladder's chunk stands. |
+| `chunk` | `*const fn (p: *const Parsed, rows: u64, widest: u32) callconv(.c) u32` |  | The chunk a prompt of `rows` rows runs at under the pinned pass `widest`; 0 = the engine's chunk. |
+
 ### `TrunkWeight` (enum(u8))
 
 A trunk tensor a drafter reads beside the trunk's forward.
@@ -1054,6 +1066,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `weights` | `*const WeightHooks` |  |  |
 | `meters` | `?*const fn (m: *anyopaque, slot: u32, out: *Str) callconv(.c) void` | `null` | `slot`'s arm counters for its request's summary lines (each a full log line), in memory the plugin owns until the next call on `m`; the counters reset. |
 | `speech` | `?*const SpeechHooks` | `null` |  |
+| `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
