@@ -114,6 +114,8 @@ pub const weights = struct {
 pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 pub const spec = struct {
     pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
+    /// A drafter's round widths (`Calibration`, `chooseRows`, `Costs`): a native drafter that cuts its own block.
+    pub const rounds = @import("sdk/spec/rounds.zig");
 };
 pub const vision = struct {
     pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");

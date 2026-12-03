@@ -291,6 +291,7 @@ test "kit: the module names the core files the DeepSeek-V4.1 runner imports, eac
         .{ "weights.shard", .{ "weights", "shard" }, @import("../../sdk/weights/shard.zig") },
         .{ "tokenizer", .{"tokenizer"}, @import("../../sdk/tokenizer/tokenizer.zig") },
         .{ "spec.mtp_acceptance", .{ "spec", "mtp_acceptance" }, @import("../../sdk/spec/mtp_acceptance.zig") },
+        .{ "spec.rounds", .{ "spec", "rounds" }, @import("../../sdk/spec/rounds.zig") },
         .{ "vision.qwen_vision", .{ "vision", "qwen_vision" }, @import("../../sdk/vision/qwen_vision.zig") },
         .{ "blocks.attention.contract", .{ "blocks", "attention", "contract" }, @import("../../sdk/blocks/attention/contract.zig") },
         .{ "testing.pack_config", .{ "testing", "pack_config" }, @import("../../sdk/testing/pack_config.zig") },
