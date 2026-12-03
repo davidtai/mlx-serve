@@ -44,7 +44,7 @@ Declared today:
   `k2_horizon`, `gpt_oss`. `deepseek_v4` has no prefix cache.
 - **Concurrent**: archs that batch decode (B > 1) are not row-exact across batch widths; serial archs (`qwen3_next`,
   `laguna`, `kolibri1`, `bailing_hybrid`, `hy_v3`, `inkling`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
-  `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it.
+  `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it. `--no-batched-decode` decodes one request at a time per model, deterministic on the MLX path (embedded engines keep their own session books); guard: the arm in `tests/test_batched_equivalence.sh`.
 - **Concurrent, a served drafter's groups** (`inkling2`): a greedy or seeded request groups with the others by default, so
   a near-tie token can follow who else is served and in what order. With `MLX_SERVE_GREEDY_SOLO_ROUNDS=1` it rounds
   alone (`native_group.roundsAlone`, at a multi-user throughput cost), so its text is the one it gets alone, except: past 16
