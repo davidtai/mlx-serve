@@ -128,3 +128,6 @@ attention.qkv_mpp.cfgs
 gather.gather.no_route
 gather.gather.no_wt
 gather.gather.routed_decline
+
+# the sampled DSpark typical-acceptance test's plant (never set in a server)
+engines.mlx.spec.dspark.typical_plant
