@@ -92,7 +92,8 @@ pub const util = struct {
 };
 pub const quant = struct {
     pub const params = @import("sdk/quant/params.zig");
-    pub const native = @import("sdk/quant/native.zig");
+    /// The weight layouts (`Weight.layout`).
+    pub const layout = @import("sdk/quant/layout.zig");
     pub const outside = @import("sdk/quant/outside.zig");
     /// The one fp4 / fp8 decode (`SCALE_HEADER`) and the encoders every fp4 / fp8 kernel reads.
     pub const fp4 = @import("sdk/quant/fp4.zig");

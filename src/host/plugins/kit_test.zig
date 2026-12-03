@@ -276,7 +276,7 @@ test "kit: the module names the core files the DeepSeek-V4.1 runner imports, eac
         .{ "util.crt", .{ "util", "crt" }, @import("../../sdk/util/crt.zig") },
         .{ "util.err_name", .{ "util", "err_name" }, @import("../../sdk/util/err_name.zig") },
         .{ "quant.params", .{ "quant", "params" }, @import("../../sdk/quant/params.zig") },
-        .{ "quant.native", .{ "quant", "native" }, @import("../../sdk/quant/native.zig") },
+        .{ "quant.layout", .{ "quant", "layout" }, @import("../../sdk/quant/layout.zig") },
         .{ "quant.outside", .{ "quant", "outside" }, @import("../../sdk/quant/outside.zig") },
         .{ "quant.fp4", .{ "quant", "fp4" }, @import("../../sdk/quant/fp4.zig") },
         .{ "quant.fp_encode", .{ "quant", "fp_encode" }, @import("../../sdk/quant/fp_encode.zig") },
