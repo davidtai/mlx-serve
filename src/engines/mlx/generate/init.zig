@@ -292,12 +292,12 @@ pub fn initWithOptions(
     const AcceptRoute = struct {
         graph: MtpGraphFn,
         prefix: mtp_acceptance.PrefixFn,
-        param: f32,
+        param: mtp_acceptance.Param,
     };
     const accept_route: AcceptRoute = switch (options.mtp_acceptance) {
-        .exact => .{ .graph = mtpBatchedExactGraph, .prefix = mtp_acceptance.exactPrefix, .param = 0 },
-        .typical => |cfg| .{ .graph = mtpBatchedTypicalGraph, .prefix = mtp_acceptance.typicalPrefix, .param = cfg.delta },
-        .tokenv3 => |alpha| .{ .graph = mtpBatchedTokenV3Graph, .prefix = mtp_acceptance.tokenV3Prefix, .param = alpha },
+        .exact => .{ .graph = mtpBatchedExactGraph, .prefix = mtp_acceptance.exactPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
+        .typical => .{ .graph = mtpBatchedTypicalGraph, .prefix = mtp_acceptance.typicalPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
+        .tokenv3 => .{ .graph = mtpBatchedTokenV3Graph, .prefix = mtp_acceptance.tokenV3Prefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
     };
     if (mtp_active and std.meta.activeTag(options.mtp_acceptance) != .exact) {
         switch (options.mtp_acceptance) {

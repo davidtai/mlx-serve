@@ -266,7 +266,7 @@ pub const Generator = struct {
     /// Installed verifier route; selected once at init, not checked per token.
     mtp_accept_graph: MtpGraphFn = mtpBatchedExactGraph,
     mtp_accept_prefix: mtp_acceptance.PrefixFn = mtp_acceptance.exactPrefix,
-    mtp_accept_param: f32 = 0,
+    mtp_accept_param: mtp_acceptance.Param = .{},
     /// A sampled request drafts only depth 0 from the draft sampler, every later depth by argmax.
     mtp_greedy_tail: bool = false,
     /// A row-exact trunk verifies sampled rounds with the serial sampler itself:
