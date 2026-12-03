@@ -917,6 +917,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 sch.io,
                 entry.path,
                 layout_ns,
+                params.config.config_overrides_applied,
             ) catch |err| {
                 log.warn("[disk-cache] fingerprint failed: {s} — persistence off for this model\n", .{@errorName(err)});
                 break :attach;
