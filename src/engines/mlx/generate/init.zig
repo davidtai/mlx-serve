@@ -112,6 +112,7 @@ pub fn initWithOptions(
     var options = options_in;
     var dspark_active = false;
     var dspark_stochastic = false;
+    var dspark_typical: ?mtp_acceptance.Typical = null;
     if ((intree.dsv4(xfm) != null or intree.dsv41(xfm) != null or plugin_driver.nativeDrafter(xfm) != null) and (options.pld_enabled or options.drafter_enabled or options.mtp_enabled or options.dflash_enabled)) {
         // DSpark lift: dsv4's OWN draft mode (block-parallel stages +
         // snapshot rollback inside deepseek_v4.zig) may engage when the
@@ -137,6 +138,21 @@ pub fn initWithOptions(
         if (xfm.dsparkStages() > 0 and !dspark_env_off and arm != .off) {
             dspark_active = true;
             dspark_stochastic = arm == .stochastic;
+            // A sampled request whose acceptance nothing set (exact, no model setting, no process flag) takes its
+            // served drafter's default typical pair, which a plugin offers only under a lossy setting of its own.
+            if (dspark_stochastic and std.meta.activeTag(options.mtp_acceptance) == .exact and xfm.config.mtp_acceptance_override == null and
+                std.meta.activeTag(generate_mod.mtp_acceptance_default) == .exact)
+                if (plugin_driver.nativeDefaultTypical(xfm)) |t| {
+                    options.mtp_acceptance = .{ .typical = t };
+                };
+            // The sampled arm takes the request's acceptance mode: typical (LOSSY) where it asks for it, else exact.
+            if (dspark_stochastic) switch (options.mtp_acceptance) {
+                .typical => |cfg| {
+                    dspark_typical = cfg;
+                    log.info("  [dspark-accept] typical delta={d:.3} eps={d:.3} NOT distribution-exact (copied drafts exact)\n", .{ cfg.delta, cfg.eps });
+                },
+                .exact, .tokenv3 => {},
+            };
             if (dspark_stochastic) {
                 log.info("  spec=dspark (stochastic; {s} native draft stages, block={d})\n", .{ xfm.config.model_type, ds_block });
             } else {
@@ -1042,6 +1058,7 @@ pub fn initWithOptions(
             .pld_enabled = pld_active,
             .dspark_enabled = dspark_active,
             .dspark_stochastic = dspark_stochastic,
+            .dspark_typical = dspark_typical,
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
             // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly.
             .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (plugin_driver.nativeDrafter(xfm) != null) .{
