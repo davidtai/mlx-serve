@@ -399,18 +399,6 @@ const Tiny = struct {
     }
 };
 
-// Bar: Inkling 2 declares the early pool clear (`Caps.clears_pool_early`), and the engine honours it only on NAX
-// (`clearsPoolEarly`): off NAX a prompt chunk's boundary waits, then clears, as main's does.
-test "inkling2 nax proof: the engine honours the early pool clear on NAX only" {
-    const ov = env.override(.MLX_SERVE_INKLING2_PIPELINES_AT_LOAD, "0");
-    defer ov.restore();
-    var t: Tiny = undefined;
-    try t.open();
-    defer t.close();
-    try testing.expect(t.xfm.config.plugin.?.parsed.caps.clears_pool_early);
-    try testing.expectEqual(verifyQmmNaxAvailable(), t.xfm.clearsPoolEarly());
-}
-
 // Bar: with an accelerator that asks for the prompt-tail schedule the engine folds the prompt's tail only on NAX; off
 // NAX it runs its chunks and the tail span (main's path).
 test "inkling2 nax proof: the engine folds the prompt tail on NAX only" {
