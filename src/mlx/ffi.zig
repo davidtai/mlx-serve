@@ -342,6 +342,18 @@ pub extern "c" fn mlx_array_tostring(str: *mlx_string, arr: mlx_array) c_int;
 pub extern "c" fn mlx_array_ndim(arr: mlx_array) usize;
 pub extern "c" fn mlx_array_shape(arr: mlx_array) [*]const c_int;
 pub extern "c" fn mlx_array_strides(arr: mlx_array) [*]const usize;
+
+pub fn arrayIsAvailable(arr: mlx_array) bool {
+    var avail = false;
+    return _mlx_array_is_available(&avail, arr) == 0 and avail;
+}
+
+/// Returns `arr`'s strides only when `arr` is evaluated (`arrayIsAvailable`); an
+/// unevaluated view reports default row-contiguous strides until eval.
+pub fn arrayStridesIfAvailable(arr: mlx_array) ?[*]const usize {
+    if (!arrayIsAvailable(arr)) return null;
+    return mlx_array_strides(arr);
+}
 pub extern "c" fn mlx_array_size(arr: mlx_array) usize;
 pub extern "c" fn mlx_array_dtype(arr: mlx_array) mlx_dtype;
 pub extern "c" fn mlx_array_eval(arr: mlx_array) c_int;

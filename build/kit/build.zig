@@ -22,7 +22,7 @@ pub fn plugin(b: *std.Build, opts: Options) *std.Build.Step.Compile {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const kit = b.dependency("mlx_serve_kit", .{});
-    const mlx_serve = kitModule(b, kit, target, optimize);
+    const mlx_serve = kitModule(b, kit, target, optimize, bundledTurbonax(b, kit, target, optimize));
     const tc = b.addTranslateC(.{ .root_source_file = kit.path("include/mlx/c/mlx.h"), .target = target, .optimize = optimize });
     tc.addIncludePath(kit.path("include"));
     const imports: []const std.Build.Module.Import = &.{
@@ -67,9 +67,10 @@ pub fn streamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void {
     m.addIncludePath(kit.path(csrc));
 }
 
-/// The kit's one Zig module, `mlx_serve`, with the `mlx_steel_sources` module `kit.blocks.qmm` embeds and TurboNAX
-/// (`lib/turbonax/`, the gathers of `kit.blocks.moe`), whose `sdk` is the kit module itself.
-fn kitModule(b: *std.Build, kit: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+/// The kit's one Zig module, `mlx_serve`, with the `mlx_steel_sources` module `kit.blocks.qmm` embeds and `turbonax`
+/// (the gathers of `kit.blocks.moe`), whose `sdk` becomes the kit module itself. A plugin passes the kit's own
+/// `lib/turbonax` (`bundledTurbonax`); TurboNAX's suite passes the tree under test, so one TurboNAX is compiled.
+pub fn kitModule(b: *std.Build, kit: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, turbonax: *std.Build.Module) *std.Build.Module {
     const steel = b.createModule(.{ .root_source_file = kit.path("lib/mlx_steel_sources.zig"), .target = target, .optimize = optimize });
     const m = b.createModule(.{
         .root_source_file = kit.path("src/kit.zig"),
@@ -77,15 +78,14 @@ fn kitModule(b: *std.Build, kit: *std.Build.Dependency, target: std.Build.Resolv
         .optimize = optimize,
         .imports = &.{.{ .name = "mlx_steel_sources", .module = steel }},
     });
-    const nax = b.createModule(.{
-        .root_source_file = kit.path("lib/turbonax/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "sdk", .module = m }},
-    });
-    m.addImport("turbonax", nax);
+    turbonax.addImport("sdk", m);
+    m.addImport("turbonax", turbonax);
     return m;
+}
+
+/// The TurboNAX the kit ships (`lib/turbonax/`), for `kitModule`.
+fn bundledTurbonax(b: *std.Build, kit: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = kit.path("lib/turbonax/src/root.zig"), .target = target, .optimize = optimize, .link_libc = true });
 }
 
 /// Builds an object compiled from the build folder's `check.zig` over the kit (`checks/blocks`): the kit's own proof that
@@ -95,7 +95,7 @@ pub fn blocksCheck(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const kit = b.dependency("mlx_serve_kit", .{});
-    const mlx_serve = kitModule(b, kit, target, optimize);
+    const mlx_serve = kitModule(b, kit, target, optimize, bundledTurbonax(b, kit, target, optimize));
     const obj = b.addObject(.{ .name = "blocks_check", .root_module = b.createModule(.{
         .root_source_file = b.path("check.zig"),
         .target = target,
