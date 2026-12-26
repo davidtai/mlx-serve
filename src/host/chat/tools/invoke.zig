@@ -16,7 +16,8 @@ const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const inklingTrailingNameRun = @import("inkling.zig").inklingTrailingNameRun;
 const dsmlAttr = @import("dsml.zig").dsmlAttr;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
-const isJsonLiteral = @import("../../../sdk/util/json_text.zig").isJsonLiteral;
+const json_text = @import("../../../sdk/util/json_text.zig");
+const isJsonLiteral = json_text.isJsonLiteral;
 
 // ── ATEM tool calls (Muse-Glimmer / `muse_glimmer`) ────────────────────
 //
@@ -96,6 +97,10 @@ pub fn parseHarmonyToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
             if (std.mem.indexOf(u8, body, tag)) |e| body = body[0..e];
         }
         const args_src = balancedJsonObject(std.mem.trim(u8, body, " \n\t\r")) orelse "{}";
+        if (!json_text.checkNestingDepth(args_src, json_text.MAX_JSON_NESTING_DEPTH)) {
+            if (next == null) break;
+            continue;
+        }
 
         const name = try allocator.dupe(u8, name_slice);
         errdefer allocator.free(name);
@@ -187,8 +192,13 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
         const vend_rel = std.mem.indexOf(u8, body[vstart..], d.param_close) orelse break;
         const raw = body[vstart .. vstart + vend_rel];
         const typed = d.json_values or isJsonLiteral(std.mem.trim(u8, raw, " \t\r\n"));
-        const v: std.json.Value = if (!typed) .{ .string = raw } else std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
-            std.json.Value{ .string = raw };
+        const v: std.json.Value = if (!typed) .{ .string = raw } else json_text.parseFromSliceLeakyMaxDepth(
+            std.json.Value,
+            aa,
+            raw,
+            .{},
+            json_text.MAX_JSON_NESTING_DEPTH - 1,
+        ) catch std.json.Value{ .string = raw };
         try map.put(aa, pname, v);
         found = true;
         pos = vstart + vend_rel + d.param_close.len;
@@ -391,4 +401,20 @@ test "parseToolCalls: a bare <invoke> in prose or inside another dialect's value
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write", calls[0].name);
     try testing.expect(!calls[0].inferred);
+}
+
+test "parseAtemToolCalls: deeply nested parameter value stays a string" {
+    const allocator = testing.allocator;
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(allocator);
+    try deep.appendSlice(allocator, "<atem:calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">");
+    try deep.appendNTimes(allocator, '[', 300);
+    try deep.appendNTimes(allocator, ']', 300);
+    try deep.appendSlice(allocator, "</atem:parameter></atem:invoke></atem:calls>");
+    const calls = (try parseToolCalls(allocator, deep.items)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    const parsed = try json_text.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+    defer parsed.deinit();
+    try testing.expect(parsed.value.object.get("edits").? == .string);
 }

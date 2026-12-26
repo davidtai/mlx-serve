@@ -84,10 +84,95 @@ pub fn quoteNonFinite(a: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Maximum JSON container (`{` / `[`) nesting depth permitted by bounded parsers.
+pub const MAX_JSON_NESTING_DEPTH: usize = 128;
+
+/// Error returned when JSON container nesting exceeds the configured limit.
+pub const DepthError = error{NestingTooDeep};
+
+/// String- and escape-aware check that JSON container (`{` / `[`) nesting in
+/// `bytes` never exceeds `max_depth`. Brackets inside JSON string literals are
+/// ignored.
+pub fn checkNestingDepth(bytes: []const u8, max_depth: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (bytes) |b| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == '\\') {
+                escaped = true;
+            } else if (b == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (b) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > max_depth) return false;
+            },
+            '}', ']' => depth -|= 1,
+            else => {},
+        }
+    }
+    return true;
+}
+
+/// Depth-bounded wrapper around `std.json.parseFromSlice` capped at
+/// `MAX_JSON_NESTING_DEPTH`.
+pub fn parseFromSlice(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    s: []const u8,
+    options: std.json.ParseOptions,
+) (std.json.ParseError(std.json.Scanner) || DepthError)!std.json.Parsed(T) {
+    return parseFromSliceMaxDepth(T, allocator, s, options, MAX_JSON_NESTING_DEPTH);
+}
+
+/// Depth-bounded wrapper around `std.json.parseFromSlice` with an explicit
+/// `max_depth` ceiling.
+pub fn parseFromSliceMaxDepth(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    s: []const u8,
+    options: std.json.ParseOptions,
+    max_depth: usize,
+) (std.json.ParseError(std.json.Scanner) || DepthError)!std.json.Parsed(T) {
+    if (!checkNestingDepth(s, max_depth)) return error.NestingTooDeep;
+    return std.json.parseFromSlice(T, allocator, s, options);
+}
+
+/// Depth-bounded wrapper around `std.json.parseFromSliceLeaky` capped at
+/// `MAX_JSON_NESTING_DEPTH`.
+pub fn parseFromSliceLeaky(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    s: []const u8,
+    options: std.json.ParseOptions,
+) (std.json.ParseError(std.json.Scanner) || DepthError)!T {
+    return parseFromSliceLeakyMaxDepth(T, allocator, s, options, MAX_JSON_NESTING_DEPTH);
+}
+
+/// Depth-bounded wrapper around `std.json.parseFromSliceLeaky` with an explicit
+/// `max_depth` ceiling.
+pub fn parseFromSliceLeakyMaxDepth(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    s: []const u8,
+    options: std.json.ParseOptions,
+    max_depth: usize,
+) (std.json.ParseError(std.json.Scanner) || DepthError)!T {
+    if (!checkNestingDepth(s, max_depth)) return error.NestingTooDeep;
+    return std.json.parseFromSliceLeaky(T, allocator, s, options);
+}
+
 /// Sanitizes bare non-finite floats (`Infinity`, `-Infinity`, `NaN`, `-NaN`) and parses `text` into `arena`.
 pub fn parseValue(arena: std.mem.Allocator, text: []const u8) !std.json.Value {
     const clean = try quoteNonFiniteIfNeeded(arena, text);
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, clean, .{});
+    return parseFromSliceLeaky(std.json.Value, arena, clean, .{});
 }
 
 /// Fast-path sanitizer into `arena`: returns `text` unchanged when neither `Infinity` nor `NaN` appears anywhere in
@@ -406,4 +491,31 @@ test "json text: vectorized write matches JSON round-trip across 16-byte UTF-8 a
     var fw: std.Io.Writer = .fixed(&fixed_buf);
     try write(&fw, input);
     try testing.expectEqualStrings(want, fw.buffered());
+}
+
+test "json text: depth-bounded parseFromSlice enforces MAX_JSON_NESTING_DEPTH at 128/129" {
+    const a = testing.allocator;
+    // Brackets inside strings do not count toward nesting depth.
+    try testing.expect(checkNestingDepth("{\"s\":\"[[[[[[\\\"{\\\"]]]]]]\" }", 1));
+    try testing.expect(checkNestingDepth("{\"a\":{\"b\":1}}", 2));
+    try testing.expect(!checkNestingDepth("{\"a\":{\"b\":1}}", 1));
+
+    var ok128: std.ArrayList(u8) = .empty;
+    defer ok128.deinit(a);
+    try ok128.appendNTimes(a, '[', MAX_JSON_NESTING_DEPTH);
+    try ok128.append(a, '1');
+    try ok128.appendNTimes(a, ']', MAX_JSON_NESTING_DEPTH);
+    const p128 = try parseFromSlice(std.json.Value, a, ok128.items, .{});
+    p128.deinit();
+
+    var bad129: std.ArrayList(u8) = .empty;
+    defer bad129.deinit(a);
+    try bad129.appendNTimes(a, '[', MAX_JSON_NESTING_DEPTH + 1);
+    try bad129.append(a, '1');
+    try bad129.appendNTimes(a, ']', MAX_JSON_NESTING_DEPTH + 1);
+    try testing.expectError(error.NestingTooDeep, parseFromSlice(std.json.Value, a, bad129.items, .{}));
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try testing.expectError(error.NestingTooDeep, parseValue(arena.allocator(), bad129.items));
 }

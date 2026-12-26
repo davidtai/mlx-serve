@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
@@ -114,7 +115,7 @@ pub fn appendJsonToolCallArray(
     arr_text: []const u8,
     calls: *std.ArrayList(ParsedToolCall),
 ) !void {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, arr_text, .{}) catch return;
+    const parsed = json_text.parseFromSlice(std.json.Value, allocator, arr_text, .{}) catch return;
     defer parsed.deinit();
     if (parsed.value != .array) return;
     const items = parsed.value.array.items;
@@ -192,7 +193,7 @@ pub fn parseLooseJsonObject(
 ) ?std.json.Parsed(std.json.Value) {
     const repaired = looseRepairToolCallJson(allocator, text) orelse return null;
     defer allocator.free(repaired);
-    const reparsed = std.json.parseFromSlice(std.json.Value, allocator, repaired, .{}) catch return null;
+    const reparsed = json_text.parseFromSlice(std.json.Value, allocator, repaired, .{}) catch return null;
     if (reparsed.value != .object) {
         reparsed.deinit();
         return null;
@@ -431,7 +432,7 @@ fn looseEmitString(
 }
 
 pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?ParsedToolCall {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, text, .{}) catch blk: {
+    var parsed = json_text.parseFromSlice(std.json.Value, allocator, text, .{}) catch blk: {
         // Strict parse failed. Try a chain of repairs for known shapes:
         //   1. {"name":"shell", {"command":"ls"}}           — missing `"arguments":` key entirely (Qwen MoE)
         //   2. {"name":"shell", arguments":{"command":..}}   — missing OPENING quote on `arguments` (Qwen MoE)
@@ -440,7 +441,7 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
         // Repairs are cheap and run only on the parse-failure path.
         if (repairBrokenToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
-            if (std.json.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
+            if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
                 break :blk reparsed;
             } else |_| {}
         }
@@ -451,14 +452,14 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
         //      mis-recovery that yields invalid JSON is silently discarded.
         if (looseRepairToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
-            if (std.json.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
+            if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
                 log.info("  [tool-parse] loose-repair recovered mangled tool-call JSON (raw control bytes / unescaped quotes)\n", .{});
                 break :blk reparsed;
             } else |_| {}
         }
         const completed = completeUnbalancedJsonObject(allocator, text) orelse return null;
         defer allocator.free(completed);
-        const reparsed = std.json.parseFromSlice(std.json.Value, allocator, completed, .{}) catch return null;
+        const reparsed = json_text.parseFromSlice(std.json.Value, allocator, completed, .{}) catch return null;
         break :blk reparsed;
     };
     defer parsed.deinit();
@@ -490,7 +491,10 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
         if (obj.get("arguments") orelse obj.get("parameters")) |args_val| {
             break :blk switch (args_val) {
                 .object => std.json.Stringify.valueAlloc(allocator, args_val, .{}) catch return null,
-                .string => |s| allocator.dupe(u8, s) catch return null,
+                .string => |s| blk_str: {
+                    if (!json_text.checkNestingDepth(s, json_text.MAX_JSON_NESTING_DEPTH)) return null;
+                    break :blk_str allocator.dupe(u8, s) catch return null;
+                },
                 else => return null,
             };
         }
@@ -790,6 +794,45 @@ test "parseToolCalls: <tool_call>{JSON} truncated mid-string recovers NAME + {} 
     try testing.expectEqualStrings("real", c2[0].name);
     // No name anywhere: still nothing (no invented call).
     try testing.expect((try parseToolCalls(allocator, "<tool_call>\n{\"arguments\": {\"path\": \"a")) == null);
+}
+
+test "tryParseJsonToolCall: nesting limit on object and string-encoded arguments" {
+    const allocator = testing.allocator;
+
+    // 1. String-encoded arguments at depth 128 accepted; at depth 129/300 dropped cleanly (null).
+    {
+        var esc127: std.ArrayList(u8) = .empty;
+        defer esc127.deinit(allocator);
+        for (0..127) |_| try esc127.appendSlice(allocator, "\\u005b");
+        for (0..127) |_| try esc127.appendSlice(allocator, "\\u005d");
+        const ok_raw = try std.fmt.allocPrint(allocator, "{{\"name\":\"edit_file\",\"arguments\":\"{{\\\"x\\\":{s}}}\"}}", .{esc127.items});
+        defer allocator.free(ok_raw);
+        const ok_call = tryParseJsonToolCall(allocator, ok_raw) orelse return error.ExpectedCall;
+        defer {
+            allocator.free(ok_call.name);
+            allocator.free(ok_call.arguments);
+        }
+        try testing.expectEqualStrings("edit_file", ok_call.name);
+    }
+    for ([_]usize{ 128, 300 }) |arr_depth| {
+        var esc: std.ArrayList(u8) = .empty;
+        defer esc.deinit(allocator);
+        for (0..arr_depth) |_| try esc.appendSlice(allocator, "\\u005b");
+        for (0..arr_depth) |_| try esc.appendSlice(allocator, "\\u005d");
+        const raw = try std.fmt.allocPrint(allocator, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":\"{{\\\"x\\\":{s}}}\"}}</tool_call>", .{esc.items});
+        defer allocator.free(raw);
+        try testing.expect((try parseToolCalls(allocator, raw)) == null);
+    }
+
+    // 2. Deep array literal past nesting limit is dropped.
+    var lit: std.ArrayList(u8) = .empty;
+    defer lit.deinit(allocator);
+    try lit.appendSlice(allocator, "say \"\n<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"x\":");
+    for (0..300) |_| try lit.appendSlice(allocator, "[\"]\",");
+    try lit.append(allocator, '1');
+    for (0..300) |_| try lit.append(allocator, ']');
+    try lit.appendSlice(allocator, "}}</tool_call>");
+    try testing.expect((try parseToolCalls(allocator, lit.items)) == null);
 }
 
 // ── MiniCPM5 V3 XML (`<function name="X"><param name="K">V</param></function>`) ──

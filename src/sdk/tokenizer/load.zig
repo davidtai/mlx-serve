@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../util/log.zig");
+const json_text = @import("../util/json_text.zig");
 const large_page = @import("../util/large_page_allocator.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const io_util = @import("../util/io_util.zig");
@@ -95,7 +96,7 @@ fn appendAddedTokens(io: std.Io, allocator: std.mem.Allocator, buf: *std.ArrayLi
         else => return e,
     };
     defer allocator.free(bytes);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+    const parsed = try json_text.parseFromSlice(std.json.Value, allocator, bytes, .{});
     defer parsed.deinit();
     try buf.append(allocator, '[');
     const decoder = if (parsed.value == .object) parsed.value.object.get("added_tokens_decoder") else null;
@@ -272,7 +273,7 @@ pub fn loadTekken(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u
 pub fn parseTekkenContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
     const parse_alloc = large_page.scoped(allocator);
     var sw = io_util.Stopwatch.init(io);
-    const parsed = try std.json.parseFromSlice(std.json.Value, parse_alloc, content, .{});
+    const parsed = try json_text.parseFromSlice(std.json.Value, parse_alloc, content, .{});
     defer parsed.deinit();
     log.info("  parsed tekken tokenizer ({d} MB) in {d}ms\n", .{ content.len / (1024 * 1024), sw.read() / std.time.ns_per_ms });
 
@@ -453,7 +454,7 @@ fn loadTiktokenPack(io: std.Io, allocator: std.mem.Allocator, model_dir: []const
     defer allocator.free(cfg_path);
     const cfg = readFileAllocTok(io, allocator, cfg_path) catch |e| return if (e == error.FileNotFound) error.TiktokenNoSplitRegex else e;
     defer allocator.free(cfg);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, cfg, .{});
+    const parsed = try json_text.parseFromSlice(std.json.Value, allocator, cfg, .{});
     defer parsed.deinit();
     const regex = if (parsed.value == .object) parsed.value.object.get("pretokenize_regex") else null;
     if (regex == null or regex.? != .string) return error.TiktokenNoSplitRegex;
@@ -488,7 +489,7 @@ fn slabCopy(slab: []u8, pos: *usize, s: []const u8) []const u8 {
 pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
     const parse_alloc = large_page.scoped(allocator);
     var sw = io_util.Stopwatch.init(io);
-    const parsed = try std.json.parseFromSlice(std.json.Value, parse_alloc, content, .{});
+    const parsed = try json_text.parseFromSlice(std.json.Value, parse_alloc, content, .{});
     defer parsed.deinit();
     log.info("  parsed tokenizer ({d} MB) in {d}ms\n", .{ content.len / (1024 * 1024), sw.read() / std.time.ns_per_ms });
 

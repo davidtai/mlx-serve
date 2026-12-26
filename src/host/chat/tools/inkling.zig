@@ -4,6 +4,7 @@ const std = @import("std");
 const testing = std.testing;
 
 const log = @import("../../../sdk/util/log.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const INKLING_END_TAG = @import("../reasoning/inkling.zig").INKLING_END_TAG;
 const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TAG;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
@@ -66,24 +67,26 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
 
         var name: []const u8 = prefix_name;
         var args_json: ?[]const u8 = null; // allocated when set
-        if (std.json.parseFromSlice(std.json.Value, allocator, body, .{})) |parsed| {
+        if (json_text.parseFromSlice(std.json.Value, allocator, body, .{})) |parsed| {
             defer parsed.deinit();
-            const extracted = try extractInklingFields(allocator, parsed.value, prefix_name);
+            const extracted = (try extractInklingFields(allocator, parsed.value, prefix_name)) orelse continue;
             name = extracted.name;
             args_json = extracted.args_json;
-        } else |_| {
+        } else |err| {
+            if (err == error.NestingTooDeep) continue;
             // Only a balanced body is loose-repaired; a truncated one still ships NAME + `{}` (never fragments).
             var recovered = false;
             if (balanced and isCleanBodyEnd(text[pos..])) {
                 if (parseLooseJsonObject(allocator, body, "recovered mangled Inkling tool-call JSON")) |reparsed| {
                     defer reparsed.deinit();
-                    const extracted = try extractInklingFields(allocator, reparsed.value, prefix_name);
-                    if (extracted.args_json != null) {
-                        name = extracted.name;
-                        args_json = extracted.args_json;
-                        recovered = true;
-                    } else {
-                        allocator.free(extracted.name);
+                    if (try extractInklingFields(allocator, reparsed.value, prefix_name)) |extracted| {
+                        if (extracted.args_json != null) {
+                            name = extracted.name;
+                            args_json = extracted.args_json;
+                            recovered = true;
+                        } else {
+                            allocator.free(extracted.name);
+                        }
                     }
                 }
             }
@@ -119,7 +122,7 @@ fn isCleanBodyEnd(after_body: []const u8) bool {
     return std.mem.startsWith(u8, rest[i..], INKLING_INVOKE_TAG);
 }
 
-fn extractInklingFields(allocator: std.mem.Allocator, val: std.json.Value, prefix_name: []const u8) !ExtractedInkling {
+fn extractInklingFields(allocator: std.mem.Allocator, val: std.json.Value, prefix_name: []const u8) !?ExtractedInkling {
     var name: []const u8 = prefix_name;
     var args_json: ?[]const u8 = null;
     errdefer if (args_json) |a| allocator.free(a);
@@ -140,6 +143,8 @@ fn extractInklingFields(allocator: std.mem.Allocator, val: std.json.Value, prefi
                 // Re-serialize through Stringify: escaping + key dedup
                 // by construction (the tag-converter invariant).
                 args_json = std.json.Stringify.valueAlloc(allocator, av, .{}) catch null;
+            } else if (av == .string and !json_text.checkNestingDepth(av.string, json_text.MAX_JSON_NESTING_DEPTH)) {
+                return null;
             }
         }
     }
@@ -161,7 +166,7 @@ fn salvageArgs(allocator: std.mem.Allocator, body: []const u8) !?[]const u8 {
         const value = std.mem.trimStart(u8, rest[1..], " \t\r\n");
         if (!std.mem.startsWith(u8, value, "{")) continue;
         const obj = balancedJsonObject(value) orelse return null;
-        if (std.json.parseFromSlice(std.json.Value, allocator, obj, .{})) |parsed| {
+        if (json_text.parseFromSlice(std.json.Value, allocator, obj, .{})) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
                 return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});

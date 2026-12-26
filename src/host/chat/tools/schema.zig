@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
@@ -102,8 +103,11 @@ fn looseBoolSpelling(raw: []const u8) ?bool {
 /// key repeated with different values: the two are told apart by parsing
 /// first-wins and last-wins and comparing the documents.
 fn parseContainerAllowingRepeats(allocator: std.mem.Allocator, text: []const u8) ?std.json.Parsed(std.json.Value) {
-    var first = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_first }) catch return null;
-    var last = std.json.parseFromSlice(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_last }) catch {
+    // Cap container depth at MAX - 1 so embedding inside the top-level arguments
+    // object (`coerceToolArgsToSchema`) stays <= MAX_JSON_NESTING_DEPTH.
+    const max_container_depth = json_text.MAX_JSON_NESTING_DEPTH - 1;
+    var first = json_text.parseFromSliceMaxDepth(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_first }, max_container_depth) catch return null;
+    var last = json_text.parseFromSliceMaxDepth(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_last }, max_container_depth) catch {
         first.deinit();
         return null;
     };
@@ -240,11 +244,11 @@ pub fn toolCallConformsToSchema(
     call: ParsedToolCall,
     tools_json: []const u8,
 ) bool {
-    var tools = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
+    var tools = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
     defer tools.deinit();
     const props = toolPropertiesFor(tools.value, call.name) orelse return true;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return true;
+    var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return true;
     defer parsed.deinit();
     if (parsed.value != .object) return true;
 
@@ -268,7 +272,7 @@ pub fn requiredParamIsBuried(
     call: ParsedToolCall,
     tools_json: []const u8,
 ) bool {
-    var tools = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return false;
+    var tools = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return false;
     defer tools.deinit();
     const params = toolParametersFor(tools.value, call.name) orelse return false;
     const props_v = params.get("properties") orelse return false;
@@ -276,7 +280,7 @@ pub fn requiredParamIsBuried(
     if (props_v != .object or required_v != .array) return false;
     const props = props_v.object;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return false;
+    var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
 
@@ -327,7 +331,7 @@ pub fn coerceToolArgsToSchema(
     calls: []ParsedToolCall,
     tools_json: []const u8,
 ) !void {
-    var tools = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return;
+    var tools = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return;
     defer tools.deinit();
     if (tools.value != .array) return;
 
@@ -335,7 +339,7 @@ pub fn coerceToolArgsToSchema(
         const props = toolPropertiesFor(tools.value, call.name) orelse continue;
 
         // Numbers stay as their source text: a string param spelled `0.30` must not come back as `0.3`.
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{ .parse_numbers = false }) catch continue;
+        var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{ .parse_numbers = false }) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
@@ -461,7 +465,7 @@ pub fn hoistMisplacedRequiredParams(
     calls: []ParsedToolCall,
     tools_json: []const u8,
 ) !void {
-    var tools = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return;
+    var tools = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return;
     defer tools.deinit();
     if (tools.value != .array) return;
 
@@ -472,7 +476,7 @@ pub fn hoistMisplacedRequiredParams(
         if (props_v != .object or required_v != .array) continue;
         const props = props_v.object;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch continue;
+        var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
@@ -528,7 +532,7 @@ pub fn hoistMisplacedRequiredParams(
 /// forms, mirroring `toolPropertiesFor`. An unparseable/odd `tools_json`
 /// returns TRUE — never drop a call because OUR schema parse failed.
 pub fn toolNameIsDeclared(allocator: std.mem.Allocator, tools_json: []const u8, name: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
+    const parsed = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
     defer parsed.deinit();
     if (parsed.value != .array) return true;
     for (parsed.value.array.items) |tool_val| {
@@ -697,7 +701,7 @@ const edit_tools_json_test =
 ;
 
 fn parseArgsObj(allocator: std.mem.Allocator, args: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, args, .{});
+    return json_text.parseFromSlice(std.json.Value, allocator, args, .{});
 }
 
 test "coerceToolArgsToSchema: Python-style False on a boolean param becomes JSON false" {
@@ -1494,4 +1498,55 @@ test "coerceToolArgsToSchema: a STRING param spelled like a number keeps its exa
     try testing.expectEqualStrings("0.30", parsed.value.object.get("old_string").?.string);
     try testing.expectEqualStrings("1e3", parsed.value.object.get("new_string").?.string);
     try testing.expectEqual(true, parsed.value.object.get("replace_all").?.bool);
+}
+
+test "coerceToolArgsToSchema: container string nesting capped at MAX-1 (127 accepted, 128/300 stay string)" {
+    const allocator = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"edits":{"type":"array"}}}}}]
+    ;
+
+    // Boundary 127: 1 outer `[` + 126 escaped `\u005b` => container depth 127, total depth 128 -> coerced to array.
+    {
+        var esc: std.ArrayList(u8) = .empty;
+        defer esc.deinit(allocator);
+        for (0..126) |_| try esc.appendSlice(allocator, "\\u005b");
+        for (0..126) |_| try esc.appendSlice(allocator, "\\u005d");
+        const raw = try std.fmt.allocPrint(allocator, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":\"[{s}]\"}}}}</tool_call>", .{esc.items});
+        defer allocator.free(raw);
+        const calls = (try parseToolCalls(allocator, raw)).?;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        try coerceToolArgsToSchema(allocator, calls, tools);
+        const parsed = try json_text.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("edits").? == .array);
+    }
+
+    // Boundary 128 and 300: container depth > 127 stays an uncoerced string.
+    for ([_]usize{ 127, 299 }) |extra| {
+        var esc: std.ArrayList(u8) = .empty;
+        defer esc.deinit(allocator);
+        for (0..extra) |_| try esc.appendSlice(allocator, "\\u005b");
+        for (0..extra) |_| try esc.appendSlice(allocator, "\\u005d");
+        const raw = try std.fmt.allocPrint(allocator, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":{{\"edits\":\"[{s}]\"}}}}</tool_call>", .{esc.items});
+        defer allocator.free(raw);
+        const calls = (try parseToolCalls(allocator, raw)).?;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        try coerceToolArgsToSchema(allocator, calls, tools);
+        const parsed = try json_text.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("edits").? == .string);
+    }
 }

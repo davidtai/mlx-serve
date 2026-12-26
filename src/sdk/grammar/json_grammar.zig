@@ -850,7 +850,7 @@ fn anyNode() *const Node {
 const testing = std.testing;
 
 fn parseSchema(gpa: std.mem.Allocator, src: []const u8) !Schema {
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("../util/json_text.zig").parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return schema_mod.parse(gpa, v.value);
 }

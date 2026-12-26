@@ -450,7 +450,7 @@ fn readF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
 const testing = std.testing;
 
 fn parseStr(gpa: std.mem.Allocator, src: []const u8) !Schema {
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("../util/json_text.zig").parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return parse(gpa, v.value);
 }

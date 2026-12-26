@@ -1,6 +1,7 @@
 //! The XML element tool-call dialect (`<tool_NAME>` / element-per-argument bodies).
 
 const std = @import("std");
+const json_text = @import("../../../sdk/util/json_text.zig");
 
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
@@ -61,7 +62,7 @@ pub fn parseXmlElementTagToolCall(
         const trimmed = std.mem.trim(u8, body, " \t\n\r");
         if (trimmed.len == 0 or trimmed[0] != '{') return null;
         const json_body = balancedJsonObject(trimmed) orelse return null;
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch return null;
+        const parsed = json_text.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         break :blk allocator.dupe(u8, json_body) catch return null;

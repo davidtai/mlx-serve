@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const testing = std.testing;
 
 const indexOfThinkCloseTag = @import("../reasoning/think_tags.zig").indexOfThinkCloseTag;
@@ -318,6 +319,10 @@ fn parseNonMistralTagDialects(
                 }
                 // Attribute shape — body is JUST the args, take name from attr.
                 if (attr_name) |an| {
+                    if (!json_text.checkNestingDepth(json_body, json_text.MAX_JSON_NESTING_DEPTH)) {
+                        search_pos = advance_to;
+                        continue;
+                    }
                     const name_owned = try allocator.dupe(u8, an);
                     errdefer allocator.free(name_owned);
                     const args_owned = try allocator.dupe(u8, json_body);
@@ -418,7 +423,7 @@ fn parseNonMistralTagDialects(
         }
         if (!parsed_ok and allow_json) {
             if (attr_name) |an| {
-                if (std.json.parseFromSlice(std.json.Value, allocator, balanced, .{})) |parsed| {
+                if (json_text.parseFromSlice(std.json.Value, allocator, balanced, .{})) |parsed| {
                     defer parsed.deinit();
                     if (parsed.value == .object) {
                         const name_owned = try allocator.dupe(u8, an);
@@ -645,21 +650,33 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
     // still fails, fall back to `{}` — a client can retry a named call with empty
     // args, but invalid JSON it cannot parse at all. This makes the "args are
     // always valid JSON" invariant structural, not per-converter.
-    for (calls.items) |*tc| {
-        if (jsonIsValidObject(allocator, tc.arguments)) continue;
-        if (looseRepairToolCallJson(allocator, tc.arguments)) |repaired| {
-            if (jsonIsValidObject(allocator, repaired)) {
-                allocator.free(tc.arguments);
-                tc.arguments = repaired;
-                continue;
-            }
-            allocator.free(repaired);
+    var idx: usize = 0;
+    while (idx < calls.items.len) {
+        const tc = &calls.items[idx];
+        if (!json_text.checkNestingDepth(tc.arguments, json_text.MAX_JSON_NESTING_DEPTH)) {
+            const removed = calls.orderedRemove(idx);
+            allocator.free(removed.name);
+            allocator.free(removed.arguments);
+            continue;
         }
-        log.info("  [tool-parse] unrepairable args for '{s}' → empty object (never ship invalid JSON)\n", .{tc.name});
-        const empty = try allocator.dupe(u8, "{}");
-        allocator.free(tc.arguments);
-        tc.arguments = empty;
+        if (!jsonIsValidObject(allocator, tc.arguments)) {
+            if (looseRepairToolCallJson(allocator, tc.arguments)) |repaired| {
+                if (jsonIsValidObject(allocator, repaired)) {
+                    allocator.free(tc.arguments);
+                    tc.arguments = repaired;
+                    idx += 1;
+                    continue;
+                }
+                allocator.free(repaired);
+            }
+            log.info("  [tool-parse] unrepairable args for '{s}' → empty object (never ship invalid JSON)\n", .{tc.name});
+            const empty = try allocator.dupe(u8, "{}");
+            allocator.free(tc.arguments);
+            tc.arguments = empty;
+        }
+        idx += 1;
     }
+    if (calls.items.len == 0) return null;
 
     return try calls.toOwnedSlice(allocator);
 }
@@ -667,7 +684,7 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
 /// True when `s` strict-parses as a JSON object. Cheap arbiter for the
 /// parseToolCalls safety net.
 fn jsonIsValidObject(allocator: std.mem.Allocator, s: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, s, .{}) catch return false;
+    var parsed = json_text.parseFromSlice(std.json.Value, allocator, s, .{}) catch return false;
     defer parsed.deinit();
     return parsed.value == .object;
 }
@@ -1537,5 +1554,64 @@ test "parseToolCallsFromContent: literal </think> or <channel|> after a tool cal
         }
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("Read", calls[0].name);
+    }
+}
+
+test "parseToolCalls: unclosed or over-deep JSON calls drop instead of salvaging {}" {
+    const allocator = testing.allocator;
+    const open130: [130]u8 = @splat('[');
+    const close130: [130]u8 = @splat(']');
+
+    // Unclosed `<tool_call>` with over-deep unclosed JSON body -> dropped, not `{}`.
+    {
+        const text = "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130;
+        const calls = try parseToolCalls(allocator, text);
+        defer if (calls) |c| {
+            for (c) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(c);
+        };
+        try testing.expect(calls == null);
+    }
+    // Unclosed `<tool_call>` with balanced over-deep JSON body -> dropped, not `{}`.
+    {
+        const text = "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130 ++ close130 ++ "}}";
+        const calls = try parseToolCalls(allocator, text);
+        defer if (calls) |c| {
+            for (c) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(c);
+        };
+        try testing.expect(calls == null);
+    }
+    // Unclosed `<tool_call name="edit_file">` with over-deep JSON body -> dropped, not `{}`.
+    {
+        const text = "<tool_call name=\"edit_file\">{\"edits\":" ++ open130 ++ close130 ++ "}";
+        const calls = try parseToolCalls(allocator, text);
+        defer if (calls) |c| {
+            for (c) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(c);
+        };
+        try testing.expect(calls == null);
+    }
+    // Gemma 4 call with over-deep JSON body -> dropped, not `{}`.
+    {
+        const text = "<|tool_call>call:edit_file{\"edits\":" ++ open130 ++ close130 ++ "}<tool_call|>";
+        const calls = try parseToolCalls(allocator, text);
+        defer if (calls) |c| {
+            for (c) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(c);
+        };
+        try testing.expect(calls == null);
     }
 }

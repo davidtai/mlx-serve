@@ -106,10 +106,14 @@ fn pythonicUnescape(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
     return out.toOwnedSlice(arena);
 }
 
+/// Maximum nesting depth for recursive Python literal containers (`[...]` / `{...}`),
+/// matching `gemma4_max_depth`.
+const pythonic_max_depth: usize = 64;
+
 /// A Python literal → its JSON value. Anything undecidable stays a string
 /// VERBATIM rather than being guessed at, so a client's own validation error
 /// stays honest (the `coerceToolArgsToSchema` contract, one layer down).
-fn pythonicLiteral(arena: std.mem.Allocator, raw: []const u8) !std.json.Value {
+fn pythonicLiteral(arena: std.mem.Allocator, raw: []const u8, depth: usize) (std.mem.Allocator.Error || error{NestingTooDeep})!std.json.Value {
     const s = std.mem.trim(u8, raw, " \t\n\r");
     if (s.len == 0) return .{ .string = "" };
 
@@ -121,26 +125,28 @@ fn pythonicLiteral(arena: std.mem.Allocator, raw: []const u8) !std.json.Value {
     if (std.mem.eql(u8, s, "None")) return .null;
 
     if (s[0] == '[' and s[s.len - 1] == ']') {
+        if (depth >= pythonic_max_depth) return error.NestingTooDeep;
         var arr = std.json.Array.init(arena);
         var it = PythonicParts{ .s = s[1 .. s.len - 1] };
         while (it.next()) |part| {
             if (std.mem.trim(u8, part, " \t\n\r").len == 0) continue;
-            try arr.append(try pythonicLiteral(arena, part));
+            try arr.append(try pythonicLiteral(arena, part, depth + 1));
         }
         return .{ .array = arr };
     }
     if (s[0] == '{' and s[s.len - 1] == '}') {
+        if (depth >= pythonic_max_depth) return error.NestingTooDeep;
         var obj: std.json.ObjectMap = .empty;
         var it = PythonicParts{ .s = s[1 .. s.len - 1] };
         while (it.next()) |part| {
             const colon = pythonicScan(part, 0, pythonicIsColon) orelse continue;
-            const key_v = try pythonicLiteral(arena, part[0..colon]);
+            const key_v = try pythonicLiteral(arena, part[0..colon], depth + 1);
             const key = switch (key_v) {
                 .string => |k| k,
                 else => continue,
             };
             if (key.len == 0 or obj.getEntry(key) != null) continue;
-            try obj.put(arena, key, try pythonicLiteral(arena, part[colon + 1 ..]));
+            try obj.put(arena, key, try pythonicLiteral(arena, part[colon + 1 ..], depth + 1));
         }
         return .{ .object = obj };
     }
@@ -209,15 +215,24 @@ pub fn parsePythonicToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
             };
 
             var args_map: std.json.ObjectMap = .empty;
+            var too_deep = false;
             if (args) |a| {
                 var parts = PythonicParts{ .s = a };
                 while (parts.next()) |part| {
                     const eq = pythonicScan(part, 0, pythonicIsEquals) orelse continue;
                     const key = std.mem.trim(u8, part[0..eq], " \t\n\r");
                     if (key.len == 0 or args_map.getEntry(key) != null) continue;
-                    try args_map.put(arena, key, try pythonicLiteral(arena, part[eq + 1 ..]));
+                    const lit = pythonicLiteral(arena, part[eq + 1 ..], 0) catch |err| switch (err) {
+                        error.NestingTooDeep => {
+                            too_deep = true;
+                            break;
+                        },
+                        error.OutOfMemory => return error.OutOfMemory,
+                    };
+                    try args_map.put(arena, key, lit);
                 }
             }
+            if (too_deep) continue;
 
             const args_str = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
             errdefer allocator.free(args_str);
@@ -349,4 +364,29 @@ test "pythonic: an unparseable value stays honest as a string, and keys dedup" {
 test "pythonic: the marker is required — prose that mentions a call is not one" {
     const allocator = testing.allocator;
     try testing.expect((try parseToolCalls(allocator, "Call get_weather(city='Paris') to do that.")) == null);
+}
+
+test "pythonic: nesting depth capped at 64 (64 accepted, 65 and 300 dropped cleanly)" {
+    const allocator = testing.allocator;
+    var ok64: std.ArrayList(u8) = .empty;
+    defer ok64.deinit(allocator);
+    try ok64.appendSlice(allocator, "<|tool_call_start|>[f(x=");
+    try ok64.appendNTimes(allocator, '[', 64);
+    try ok64.append(allocator, '1');
+    try ok64.appendNTimes(allocator, ']', 64);
+    try ok64.appendSlice(allocator, ")]<|tool_call_end|>");
+    const calls64 = (try parseToolCalls(allocator, ok64.items)).?;
+    defer freeParsedCalls(calls64);
+    try testing.expectEqual(@as(usize, 1), calls64.len);
+
+    for ([_]usize{ 65, 300 }) |depth| {
+        var deep: std.ArrayList(u8) = .empty;
+        defer deep.deinit(allocator);
+        try deep.appendSlice(allocator, "<|tool_call_start|>[f(x=");
+        try deep.appendNTimes(allocator, '[', depth);
+        try deep.append(allocator, '1');
+        try deep.appendNTimes(allocator, ']', depth);
+        try deep.appendSlice(allocator, ")]<|tool_call_end|>");
+        try testing.expect((try parseToolCalls(allocator, deep.items)) == null);
+    }
 }

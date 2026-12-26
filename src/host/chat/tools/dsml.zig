@@ -5,7 +5,8 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
-const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
+const json_text = @import("../../../sdk/util/json_text.zig");
+const appendJsonString = json_text.appendJsonString;
 
 /// Inkling tool calls: `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`
 /// per call (one message each; parallel calls are consecutive messages). The
@@ -171,7 +172,13 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
 fn dsmlValueIsJson(allocator: std.mem.Allocator, value: []const u8) bool {
     const trimmed = std.mem.trim(u8, value, " \t\n\r");
     if (trimmed.len == 0) return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return false;
+    const parsed = json_text.parseFromSliceMaxDepth(
+        std.json.Value,
+        allocator,
+        trimmed,
+        .{},
+        json_text.MAX_JSON_NESTING_DEPTH - 1,
+    ) catch return false;
     parsed.deinit();
     return true;
 }

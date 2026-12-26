@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const testing = std.testing;
 
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
@@ -49,13 +50,13 @@ fn inferBareJsonToolCallsInner(allocator: std.mem.Allocator, text: []const u8, t
     if (!std.mem.startsWith(u8, trimmed, "{")) return null;
     const obj_slice = balancedJsonObject(trimmed) orelse return null;
 
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, obj_slice, .{}) catch return null;
+    const parsed = json_text.parseFromSlice(std.json.Value, allocator, obj_slice, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const obj = parsed.value.object;
     if (obj.count() == 0) return null;
 
-    const tools_parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return null;
+    const tools_parsed = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return null;
     defer tools_parsed.deinit();
     if (tools_parsed.value != .array) return null;
 
@@ -249,6 +250,7 @@ pub fn parseSelfClosingToolTag(slice: []const u8) ?struct { name: []const u8, ar
 pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
     const t = std.mem.trimStart(u8, content, " \t\n\r");
     if (!std.mem.startsWith(u8, t, "{")) return null;
+    if (!json_text.checkNestingDepth(t, json_text.MAX_JSON_NESTING_DEPTH)) return null;
     var depth: usize = 0;
     var i: usize = 0;
     var last_str: ?[]const u8 = null; // most recent complete string at depth 1

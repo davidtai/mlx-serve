@@ -113,3 +113,12 @@ test "parseToolCalls: truncated control-tag call salvages name with empty args" 
     try testing.expectEqualStrings("{}", calls[0].arguments);
     try testing.expect(!calls[0].inferred);
 }
+
+test "parseToolCalls: unclosed over-deep control-tag call drops instead of salvaging {}" {
+    const allocator = testing.allocator;
+    const open130: [130]u8 = @splat('[');
+    const text = "<ctrl3>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130;
+    const calls = try parseToolCalls(allocator, text);
+    defer if (calls) |c| freeParsedCalls(c);
+    try testing.expect(calls == null);
+}

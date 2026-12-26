@@ -9,8 +9,9 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const sanitizeToolName = @import("json_repair.zig").sanitizeToolName;
-const isJsonLiteral = @import("../../../sdk/util/json_text.zig").isJsonLiteral;
-const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
+const json_text = @import("../../../sdk/util/json_text.zig");
+const isJsonLiteral = json_text.isJsonLiteral;
+const appendJsonString = json_text.appendJsonString;
 
 /// Parse Gemma 4 tool call format: "call:function_name{json_args}"
 /// `input_truncated`: the call had NO `<tool_call|>` close tag — the
@@ -36,7 +37,7 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
     args_str = unwrapDoubleBraces(args_str);
 
     // Try JSON first (model sometimes outputs valid JSON arguments)
-    if (std.json.parseFromSlice(std.json.Value, allocator, args_str, .{})) |parsed| {
+    if (json_text.parseFromSlice(std.json.Value, allocator, args_str, .{})) |parsed| {
         defer parsed.deinit();
         if (parsed.value == .object) {
             return .{
@@ -44,7 +45,9 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
                 .arguments = allocator.dupe(u8, args_str) catch return null,
             };
         }
-    } else |_| {}
+    } else |err| {
+        if (err == error.NestingTooDeep) return null;
+    }
 
     // Strict JSON failed — but the model may have emitted standard JSON with
     // mangled escaping (raw newlines / unescaped quotes in big content) rather

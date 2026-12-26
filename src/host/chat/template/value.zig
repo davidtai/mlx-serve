@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const pyfloat = @import("tojson.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 
 /// The code point of `seq`, which must be exactly one whole UTF-8 sequence; null for anything else.
 pub fn decodeUtf8(seq: []const u8) ?u21 {
@@ -1081,10 +1082,14 @@ pub fn isSpace(cp: u21) bool {
 /// number with a fraction or exponent a float, any other an exact integer.
 pub fn fromJson(arena: Allocator, text: []const u8, origin: Origin) JsonError!Value {
     @setRuntimeSafety(true);
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
+    const parsed = json_text.parseFromSliceLeakyMaxDepth(std.json.Value, arena, text, .{
         .duplicate_field_behavior = .use_last,
         .parse_numbers = false,
-    }) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else error.InvalidJson;
+    }, max_depth) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NestingTooDeep => error.TooDeep,
+        else => error.InvalidJson,
+    };
     return convert(arena, parsed, origin, 0);
 }
 
@@ -1302,4 +1307,15 @@ test "Str.originOf binary searches runs and originOfFrom scans monotonically in 
     try testing.expectEqual(@as(?Origin, null), s.originOf(2, 6));
     try testing.expectEqual(@as(?Origin, .template), s.originOf(0, 4));
     try testing.expectEqual(@as(?Origin, .assistant), s.originOf((n_runs - 1) * 4, n_runs * 4));
+}
+
+test "fromJson enforces max_depth" {
+    @setRuntimeSafety(true);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(testing.allocator);
+    try deep.appendNTimes(testing.allocator, '[', max_depth + 1);
+    try deep.appendNTimes(testing.allocator, ']', max_depth + 1);
+    try testing.expectError(error.TooDeep, fromJson(arena.allocator(), deep.items, .assistant));
 }

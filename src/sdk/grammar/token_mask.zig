@@ -379,7 +379,7 @@ const testing = std.testing;
 const schema_mod = @import("json_schema.zig");
 
 fn parseSchema(gpa: std.mem.Allocator, src: []const u8) !grammar_mod.Schema {
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, src, .{});
+    const v = try @import("../util/json_text.zig").parseFromSlice(std.json.Value, gpa, src, .{});
     defer v.deinit();
     return schema_mod.parse(gpa, v.value);
 }
