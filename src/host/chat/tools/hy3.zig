@@ -6,6 +6,8 @@ const testing = std.testing;
 const suffixedTagLenAt = @import("../reasoning/think_tags.zig").suffixedTagLenAt;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
+const json_text = @import("../../../sdk/util/json_text.zig");
 const isBareToolName = @import("xml_element.zig").isBareToolName;
 const earliestIndexOfAny = @import("parse.zig").earliestIndexOfAny;
 
@@ -103,7 +105,10 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
         // command / "ls -la"). The well-formed path is unchanged: its <tool_sep>
         // is consumed above, <arg_key> is found immediately, and </arg_key> is the
         // earliest close.
-        const call_end = std.mem.indexOfPos(u8, text, i, "</tool_call") orelse text.len;
+        const close_pos_opt = std.mem.indexOfPos(u8, text, i, "</tool_call");
+        const call_end = close_pos_opt orelse text.len;
+        var arg_truncated = false;
+        var too_deep = false;
         while (true) {
             const ak_at = std.mem.indexOfPos(u8, text, i, "<arg_key") orelse break;
             if (ak_at >= call_end) break;
@@ -112,9 +117,15 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
                 continue;
             };
             const key_start = ak_at + ak_len;
-            const ak_close = earliestIndexOfAny(text, key_start, &.{ "</arg_key", "</arg_value" }) orelse break;
+            const ak_close = earliestIndexOfAny(text, key_start, &.{ "</arg_key", "</arg_value" }) orelse {
+                arg_truncated = true;
+                break;
+            };
             const ak_close_len = suffixedTagLenAt(text[ak_close..], "</arg_key") orelse
-                suffixedTagLenAt(text[ak_close..], "</arg_value") orelse break;
+                suffixedTagLenAt(text[ak_close..], "</arg_value") orelse {
+                arg_truncated = true;
+                break;
+            };
             // A doubled opener (`<arg_key><arg_key>K`, Flint) keeps the key after the last one.
             var key_from = key_start;
             if (std.mem.lastIndexOf(u8, text[key_start..ak_close], "<arg_key")) |rel| {
@@ -123,29 +134,62 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
             const key = std.mem.trim(u8, text[key_from..ak_close], " \t\n\r");
             i = ak_close + ak_close_len;
             while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
-            const av_len = suffixedTagLenAt(text[i..], "<arg_value") orelse break;
+            const av_len = suffixedTagLenAt(text[i..], "<arg_value") orelse {
+                arg_truncated = true;
+                break;
+            };
             const val_start = i + av_len;
-            const av_close = std.mem.indexOfPos(u8, text, val_start, "</arg_value") orelse break;
-            const av_close_len = suffixedTagLenAt(text[av_close..], "</arg_value") orelse break;
+            const av_close = std.mem.indexOfPos(u8, text, val_start, "</arg_value") orelse {
+                arg_truncated = true;
+                break;
+            };
+            const av_close_len = suffixedTagLenAt(text[av_close..], "</arg_value") orelse {
+                arg_truncated = true;
+                break;
+            };
             const value = text[val_start..av_close];
+            if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+                too_deep = true;
+            }
             i = av_close + av_close_len;
             if (key.len > 0 and args_map.getEntry(key) == null) {
                 try args_map.put(allocator, key, .{ .string = value });
             }
         }
 
-        const args_str = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
+        const args_str = if (too_deep)
+            try allocator.dupe(u8, "{}")
+        else
+            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
         errdefer allocator.free(args_str);
         const name_owned = try allocator.dupe(u8, name);
         errdefer allocator.free(name_owned);
-        try calls.append(allocator, .{ .name = name_owned, .arguments = args_str });
 
-        if (std.mem.indexOfPos(u8, text, i, "</tool_call")) |cl| {
+        const final_close_opt = std.mem.indexOfPos(u8, text, i, "</tool_call");
+        const next_pos = if (final_close_opt) |cl| blk_cl: {
             const cl_len = suffixedTagLenAt(text[cl..], "</tool_call") orelse 0;
-            pos = if (cl_len > 0) cl + cl_len else cl + "</tool_call".len;
-        } else {
-            pos = i;
-        }
+            break :blk_cl if (cl_len > 0) cl + cl_len else text.len;
+        } else (std.mem.indexOfPos(u8, text, i, "<tool_call") orelse text.len);
+        const has_complete_close = if (final_close_opt) |cl|
+            suffixedTagLenAt(text[cl..], "</tool_call") != null
+        else
+            false;
+        const trailing_clean = !arg_truncated and std.mem.trim(u8, text[i..next_pos], " \t\r\n").len == 0;
+        const read_status: ReadStatus = if (too_deep)
+            .unreadable
+        else if (has_complete_close and !arg_truncated)
+            .whole
+        else if (!has_complete_close and !arg_truncated and args_map.count() > 0 and trailing_clean)
+            .open
+        else
+            .cut;
+        try calls.append(allocator, .{
+            .name = name_owned,
+            .arguments = args_str,
+            .read = read_status,
+            .span = .{ .start = p, .end = next_pos },
+        });
+        pos = next_pos;
     }
 }
 
@@ -235,6 +279,7 @@ test "parseToolCalls hy3: truncated mid-value recovers name + closed args only" 
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("x.txt", parsed.value.object.get("path").?.string);

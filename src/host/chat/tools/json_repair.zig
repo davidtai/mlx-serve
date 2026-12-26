@@ -7,6 +7,8 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
+const truncatedJsonCallNameUnchecked = @import("json_infer.zig").truncatedJsonCallNameUnchecked;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
 /// Repair a JSON object whose trailing closer(s) were dropped — e.g. the
@@ -106,23 +108,37 @@ pub fn balancedJsonArray(content: []const u8) ?[]const u8 {
     return null;
 }
 
+pub const ArrayParseResult = enum {
+    appended,
+    unreadable,
+    rejected_array,
+    not_json_array,
+};
+
 /// Parse a JSON array of tool-call objects (`[{"name":…,"arguments":…}, …]`)
 /// and append EVERY call. All-or-nothing: if any element fails to parse as a
 /// tool call, nothing is appended — a prose-ish array must pass through as
-/// text rather than half-execute.
+/// text rather than half-execute. Returns `.unreadable` when the array exceeds
+/// the nesting bound or contains an unreadable/cut element, `.rejected_array`
+/// for a valid JSON array whose items are not all tool calls, and
+/// `.not_json_array` when `arr_text` is not JSON (e.g. a `[Note]` prefix).
 pub fn appendJsonToolCallArray(
     allocator: std.mem.Allocator,
     arr_text: []const u8,
     calls: *std.ArrayList(ParsedToolCall),
-) !void {
-    const parsed = json_text.parseFromSlice(std.json.Value, allocator, arr_text, .{}) catch return;
+) !ArrayParseResult {
+    const parsed = json_text.parseFromSlice(std.json.Value, allocator, arr_text, .{}) catch |err| {
+        if (err == error.NestingTooDeep) return .unreadable;
+        return .not_json_array;
+    };
     defer parsed.deinit();
-    if (parsed.value != .array) return;
+    if (parsed.value != .array) return .not_json_array;
     const items = parsed.value.array.items;
-    if (items.len == 0) return;
+    if (items.len == 0) return .rejected_array;
 
     var pending = std.ArrayList(ParsedToolCall).empty;
     var ok = true;
+    var saw_unreadable = false;
     defer {
         for (pending.items) |tc| {
             allocator.free(tc.name);
@@ -146,11 +162,19 @@ pub fn appendJsonToolCallArray(
             ok = false;
             break;
         };
+        if (tc.read != .whole and tc.read != .repaired) {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+            saw_unreadable = true;
+            ok = false;
+            break;
+        }
         try pending.append(allocator, tc);
     }
-    if (!ok) return;
+    if (!ok) return if (saw_unreadable) .unreadable else .rejected_array;
     try calls.appendSlice(allocator, pending.items);
     pending.clearRetainingCapacity();
+    return .appended;
 }
 
 /// Lenient recovery for tool-call argument JSON that small models mangle when
@@ -432,7 +456,30 @@ fn looseEmitString(
 }
 
 pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?ParsedToolCall {
-    var parsed = json_text.parseFromSlice(std.json.Value, allocator, text, .{}) catch blk: {
+    return tryParseJsonToolCallWithMode(allocator, text, true);
+}
+
+pub fn tryParseJsonToolCallWithMode(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    allow_complete_unbalanced: bool,
+) ?ParsedToolCall {
+    var read: ReadStatus = .whole;
+    var parsed = json_text.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| blk: {
+        if (err == error.NestingTooDeep) {
+            const name = truncatedJsonCallNameUnchecked(text) orelse return null;
+            const name_owned = allocator.dupe(u8, name) catch return null;
+            const args_owned = allocator.dupe(u8, "{}") catch {
+                allocator.free(name_owned);
+                return null;
+            };
+            return .{
+                .name = name_owned,
+                .arguments = args_owned,
+                .read = .unreadable,
+                .span = .{ .start = 0, .end = text.len },
+            };
+        }
         // Strict parse failed. Try a chain of repairs for known shapes:
         //   1. {"name":"shell", {"command":"ls"}}           — missing `"arguments":` key entirely (Qwen MoE)
         //   2. {"name":"shell", arguments":{"command":..}}   — missing OPENING quote on `arguments` (Qwen MoE)
@@ -442,6 +489,7 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
         if (repairBrokenToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
             if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
+                read = .repaired;
                 break :blk reparsed;
             } else |_| {}
         }
@@ -454,12 +502,15 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
             defer allocator.free(repaired);
             if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
                 log.info("  [tool-parse] loose-repair recovered mangled tool-call JSON (raw control bytes / unescaped quotes)\n", .{});
+                read = .repaired;
                 break :blk reparsed;
             } else |_| {}
         }
+        if (!allow_complete_unbalanced) return null;
         const completed = completeUnbalancedJsonObject(allocator, text) orelse return null;
         defer allocator.free(completed);
         const reparsed = json_text.parseFromSlice(std.json.Value, allocator, completed, .{}) catch return null;
+        read = .repaired;
         break :blk reparsed;
     };
     defer parsed.deinit();
@@ -492,7 +543,10 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
             break :blk switch (args_val) {
                 .object => std.json.Stringify.valueAlloc(allocator, args_val, .{}) catch return null,
                 .string => |s| blk_str: {
-                    if (!json_text.checkNestingDepth(s, json_text.MAX_JSON_NESTING_DEPTH)) return null;
+                    if (!json_text.checkNestingDepth(s, json_text.MAX_JSON_NESTING_DEPTH)) {
+                        read = .unreadable;
+                        break :blk_str allocator.dupe(u8, "{}") catch return null;
+                    }
                     break :blk_str allocator.dupe(u8, s) catch return null;
                 },
                 else => return null,
@@ -525,6 +579,8 @@ pub fn tryParseJsonToolCall(allocator: std.mem.Allocator, text: []const u8) ?Par
             return null;
         },
         .arguments = args_str,
+        .read = read,
+        .span = .{ .start = 0, .end = text.len },
     };
 }
 
@@ -787,11 +843,13 @@ test "parseToolCalls: <tool_call>{JSON} truncated mid-string recovers NAME + {} 
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("edit", calls[0].name);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     // Reversed key order + whitespace variants still find the name.
     const text2 = "<tool_call>{ \"arguments\" : {\"name\": \"nope\", \"s\": \"a}b\"}, \"name\" : \"real\", \"extra\": \"unterm";
     const c2 = (try parseToolCalls(allocator, text2)) orelse return error.NoCalls;
     defer freeParsedCalls(c2);
     try testing.expectEqualStrings("real", c2[0].name);
+    try testing.expectEqual(ReadStatus.cut, c2[0].read);
     // No name anywhere: still nothing (no invented call).
     try testing.expect((try parseToolCalls(allocator, "<tool_call>\n{\"arguments\": {\"path\": \"a")) == null);
 }
@@ -821,10 +879,13 @@ test "tryParseJsonToolCall: nesting limit on object and string-encoded arguments
         for (0..arr_depth) |_| try esc.appendSlice(allocator, "\\u005d");
         const raw = try std.fmt.allocPrint(allocator, "<tool_call>{{\"name\":\"edit_file\",\"arguments\":\"{{\\\"x\\\":{s}}}\"}}</tool_call>", .{esc.items});
         defer allocator.free(raw);
-        try testing.expect((try parseToolCalls(allocator, raw)) == null);
+        const calls = (try parseToolCalls(allocator, raw)) orelse return error.ExpectedUnreadableCall;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
     }
 
-    // 2. Deep array literal past nesting limit is dropped.
+    // 2. Deep array literal past nesting limit is marked unreadable.
     var lit: std.ArrayList(u8) = .empty;
     defer lit.deinit(allocator);
     try lit.appendSlice(allocator, "say \"\n<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"x\":");
@@ -832,7 +893,10 @@ test "tryParseJsonToolCall: nesting limit on object and string-encoded arguments
     try lit.append(allocator, '1');
     for (0..300) |_| try lit.append(allocator, ']');
     try lit.appendSlice(allocator, "}}</tool_call>");
-    try testing.expect((try parseToolCalls(allocator, lit.items)) == null);
+    const lit_calls = (try parseToolCalls(allocator, lit.items)) orelse return error.ExpectedUnreadableCall;
+    defer freeParsedCalls(lit_calls);
+    try testing.expectEqual(@as(usize, 1), lit_calls.len);
+    try testing.expectEqual(ReadStatus.unreadable, lit_calls[0].read);
 }
 
 // ── MiniCPM5 V3 XML (`<function name="X"><param name="K">V</param></function>`) ──

@@ -5,9 +5,11 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
-const isPlausibleParamName = @import("../../../sdk/util/json_text.zig").isPlausibleParamName;
-const isJsonLiteral = @import("../../../sdk/util/json_text.zig").isJsonLiteral;
-const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
+const ReadStatus = @import("parse.zig").ReadStatus;
+const json_text = @import("../../../sdk/util/json_text.zig");
+const isPlausibleParamName = json_text.isPlausibleParamName;
+const isJsonLiteral = json_text.isJsonLiteral;
+const appendJsonString = json_text.appendJsonString;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
 /// End of a `<parameter=…>` value: the LAST `</parameter>` before the next opener (a value may
@@ -104,6 +106,7 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
     args_map.append(allocator, '{') catch return null;
 
     const fn_body_start = fn_info.body_start;
+    var has_close_tag = false;
     const fn_end = blk: {
         var from = fn_body_start;
         while (std.mem.indexOfPos(u8, block, from, "</function>")) |found| {
@@ -111,6 +114,7 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
                 from = past;
                 continue;
             }
+            has_close_tag = true;
             break :blk found - fn_body_start;
         }
         break :blk block.len - fn_body_start;
@@ -126,9 +130,14 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
 
     var param_search: usize = 0;
     var first_param = true;
+    var param_truncated = false;
+    var too_deep = false;
     while (std.mem.indexOf(u8, fn_body[param_search..], "<parameter=")) |ps| {
         const p_name_start = param_search + ps + "<parameter=".len;
-        const p_name_end = std.mem.indexOf(u8, fn_body[p_name_start..], ">") orelse break;
+        const p_name_end = std.mem.indexOf(u8, fn_body[p_name_start..], ">") orelse {
+            param_truncated = true;
+            break;
+        };
         const p_name = std.mem.trim(u8, fn_body[p_name_start .. p_name_start + p_name_end], " \n");
 
         // A well-formed `<parameter=NAME>` name is a clean token. When the model
@@ -144,8 +153,14 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
         }
 
         const p_val_start = p_name_start + p_name_end + 1;
-        const p_val_end = (hermesValueEnd(fn_body, p_val_start) orelse break) - p_val_start;
+        const p_val_end = (hermesValueEnd(fn_body, p_val_start) orelse {
+            param_truncated = true;
+            break;
+        }) - p_val_start;
         const p_val = stripHermesValueFraming(fn_body[p_val_start .. p_val_start + p_val_end]);
+        if (json_text.isOverDeepJsonContainer(p_val, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+            too_deep = true;
+        }
 
         // Skip a duplicate name (first wins); still advance past its block.
         var dup = false;
@@ -187,9 +202,25 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
 
     args_map.append(allocator, '}') catch return null;
 
+    const trailing = std.mem.trim(u8, fn_body[param_search..], " \t\r\n");
+    const read_status: ReadStatus = if (too_deep)
+        .unreadable
+    else if (has_close_tag and !param_truncated)
+        .whole
+    else if (!has_close_tag and !param_truncated and !first_param and trailing.len == 0)
+        .open
+    else
+        .cut;
+    const span_end = if (has_close_tag)
+        fn_body_start + fn_end + "</function>".len
+    else
+        block.len;
+
     return .{
         .name = allocator.dupe(u8, fn_name) catch return null,
-        .arguments = allocator.dupe(u8, args_map.items) catch return null,
+        .arguments = allocator.dupe(u8, if (too_deep) "{}" else args_map.items) catch return null,
+        .read = read_status,
+        .span = .{ .start = fn_start, .end = span_end },
     };
 }
 
@@ -552,6 +583,7 @@ test "qwen xml: truncated mid-parameter ships NAME + the completed params only" 
 
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("/tmp/a.ts", parsed.value.object.get("path").?.string);
@@ -593,6 +625,7 @@ test "parseToolCalls qwen: a truncated <function= call is never renamed by a JSO
         allocator.free(calls);
     }
     try testing.expectEqualStrings("write_file", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
 }
 
 test "parseToolCalls qwen: a parameter value carrying </parameter> is not emptied" {

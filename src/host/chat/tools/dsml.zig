@@ -5,6 +5,7 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const appendJsonString = json_text.appendJsonString;
 
@@ -85,6 +86,10 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
 
         var params = std.ArrayList(Param).empty;
         defer params.deinit(allocator);
+        var closed_invoke = false;
+        var param_truncated = false;
+        var trailing_clean = false;
+        var too_deep = false;
         while (true) {
             const next_param = dsmlFind(text, p, DSML_PARAM_TAG);
             const next_close = dsmlFind(text, p, DSML_INVOKE_CLOSE);
@@ -93,23 +98,27 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             const nc = if (next_close) |h| h.at else std.math.maxInt(usize);
             const ni = if (next_invoke) |h| h.at else std.math.maxInt(usize);
             if (np == std.math.maxInt(usize) and nc == std.math.maxInt(usize) and ni == std.math.maxInt(usize)) {
-                // truncated invoke: ship NAME + completed pairs
+                // Unclosed invoke: `.open` if all params complete and only whitespace trails, else `.cut`.
+                trailing_clean = std.mem.trim(u8, text[p..], " \t\r\n").len == 0;
                 p = text.len;
                 break;
             }
             if (nc <= np and nc <= ni) {
+                closed_invoke = true;
                 p = next_close.?.end;
                 break;
             }
             if (ni < np) {
                 // dropped invoke-close — the next call starts here; the outer
                 // loop picks it up from `p`.
+                closed_invoke = true;
                 p = ni;
                 break;
             }
             // parameter
             var q = next_param.?.end;
             const ptag_end = std.mem.indexOfScalarPos(u8, text, q, '>') orelse {
+                param_truncated = true;
                 p = text.len;
                 break;
             };
@@ -119,12 +128,16 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             const vstart = ptag_end + 1;
             const vclose = dsmlFind(text, vstart, DSML_PARAM_CLOSE) orelse {
                 // unterminated value = server-cut fragment; drop it, end scan
+                param_truncated = true;
                 p = text.len;
                 break;
             };
             q = vclose.end;
             if (pkey) |k| {
                 const value = text[vstart..vclose.at];
+                if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+                    too_deep = true;
+                }
                 // string attr absent (mangled opener): treat JSON-parseable
                 // values as JSON, everything else as a string.
                 const is_string = if (pstring) |sf|
@@ -148,23 +161,42 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
 
         // Build the arguments object: escaped keys, escaped string values,
         // raw (validated) JSON values.
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
-        try out.append(allocator, '{');
-        for (params.items, 0..) |prm, i| {
-            if (i > 0) try out.append(allocator, ',');
-            try appendJsonString(allocator, &out, prm.key);
-            try out.append(allocator, ':');
-            if (!prm.is_string and dsmlValueIsJson(allocator, prm.value)) {
-                try out.appendSlice(allocator, std.mem.trim(u8, prm.value, " \t\n\r"));
-            } else {
-                try appendJsonString(allocator, &out, prm.value);
+        const args_slice: []u8 = if (too_deep)
+            try allocator.dupe(u8, "{}")
+        else blk: {
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            try out.append(allocator, '{');
+            for (params.items, 0..) |prm, i| {
+                if (i > 0) try out.append(allocator, ',');
+                try appendJsonString(allocator, &out, prm.key);
+                try out.append(allocator, ':');
+                if (!prm.is_string and dsmlValueIsJson(allocator, prm.value)) {
+                    try out.appendSlice(allocator, std.mem.trim(u8, prm.value, " \t\n\r"));
+                } else {
+                    try appendJsonString(allocator, &out, prm.value);
+                }
             }
-        }
-        try out.append(allocator, '}');
+            try out.append(allocator, '}');
+            break :blk try out.toOwnedSlice(allocator);
+        };
+        errdefer allocator.free(args_slice);
         const name_owned = try allocator.dupe(u8, name);
         errdefer allocator.free(name_owned);
-        try calls.append(allocator, .{ .name = name_owned, .arguments = try out.toOwnedSlice(allocator) });
+        const read_status: ReadStatus = if (too_deep)
+            .unreadable
+        else if (closed_invoke and !param_truncated)
+            .whole
+        else if (!closed_invoke and !param_truncated and params.items.len > 0 and trailing_clean)
+            .open
+        else
+            .cut;
+        try calls.append(allocator, .{
+            .name = name_owned,
+            .arguments = args_slice,
+            .read = read_status,
+            .span = .{ .start = inv.at, .end = p },
+        });
         pos = p;
     }
 }
@@ -260,6 +292,7 @@ test "parseToolCalls dsml: truncation salvages NAME + completed pairs, never fra
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
     try testing.expectEqualStrings("{\"path\":\"/tmp/a.txt\"}", calls[0].arguments);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
 }
 
 test "parseToolCalls dsml: rich string value runs to the confirmed close" {

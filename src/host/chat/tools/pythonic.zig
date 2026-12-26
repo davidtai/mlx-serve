@@ -5,6 +5,8 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
+const json_text = @import("../../../sdk/util/json_text.zig");
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
 // ── Pythonic tool calls (LFM2.5 / `lfm2`) ──────────────────────────────
@@ -107,8 +109,8 @@ fn pythonicUnescape(arena: std.mem.Allocator, body: []const u8) ![]const u8 {
 }
 
 /// Maximum nesting depth for recursive Python literal containers (`[...]` / `{...}`),
-/// matching `gemma4_max_depth`.
-const pythonic_max_depth: usize = 64;
+/// matching `json_text.MAX_JSON_NESTING_DEPTH` (minus 1 for the enclosing args object).
+const pythonic_max_depth: usize = json_text.MAX_JSON_NESTING_DEPTH - 1;
 
 /// A Python literal → its JSON value. Anything undecidable stays a string
 /// VERBATIM rather than being guessed at, so a client's own validation error
@@ -177,11 +179,35 @@ const PythonicParts = struct {
     }
 };
 
+/// Find `<|tool_call_end|>` in `text` starting at `start` outside single/double-quoted strings.
+fn findPythonicCallEnd(text: []const u8, start: usize) ?usize {
+    var i = start;
+    var quote: u8 = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (quote != 0) {
+            if (c == '\\') {
+                i += 2;
+                continue;
+            }
+            if (c == quote) quote = 0;
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], PYTHONIC_CALL_END)) return i;
+        if (c == '\'' or c == '"') {
+            quote = c;
+        }
+        i += 1;
+    }
+    return null;
+}
+
 pub fn parsePythonicToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, PYTHONIC_CALL_START)) |p| {
         const body_start = p + PYTHONIC_CALL_START.len;
-        const close = std.mem.indexOfPos(u8, text, body_start, PYTHONIC_CALL_END);
+        const close = findPythonicCallEnd(text, body_start);
         pos = if (close) |c| c + PYTHONIC_CALL_END.len else text.len;
 
         // A dropped end marker (truncation, or the weak-model delimiter-drop
@@ -204,8 +230,7 @@ pub fn parsePythonicToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
 
             while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
             // No `(`, or no matching `)`: the cut landed inside the call. Ship
-            // the NAME with EMPTY args — never a partial value (a half-written
-            // file body is worse than a re-issued call).
+            // the NAME with EMPTY args tagged `.cut` — never executable.
             const args = blk: {
                 if (i >= body.len or body[i] != '(') break :blk null;
                 const arg_start = i + 1;
@@ -229,16 +254,33 @@ pub fn parsePythonicToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
                         },
                         error.OutOfMemory => return error.OutOfMemory,
                     };
+                    if (lit == .string and json_text.isOverDeepJsonContainer(lit.string, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+                        too_deep = true;
+                        break;
+                    }
                     try args_map.put(arena, key, lit);
                 }
             }
-            if (too_deep) continue;
 
-            const args_str = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
+            const args_str = if (too_deep)
+                try allocator.dupe(u8, "{}")
+            else
+                try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
             errdefer allocator.free(args_str);
             const name_owned = try allocator.dupe(u8, name);
             errdefer allocator.free(name_owned);
-            try calls.append(allocator, .{ .name = name_owned, .arguments = args_str });
+            const read_status: ReadStatus = if (too_deep)
+                .unreadable
+            else if (args != null)
+                .whole
+            else
+                .cut;
+            try calls.append(allocator, .{
+                .name = name_owned,
+                .arguments = args_str,
+                .read = read_status,
+                .span = .{ .start = p, .end = pos },
+            });
 
             if (args == null) break;
         }
@@ -333,6 +375,7 @@ test "pythonic: a truncated call recovers the NAME with EMPTY args, never a part
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
 }
 
 test "pythonic: tolerates a dropped outer bracket and a dropped end marker" {
@@ -366,20 +409,22 @@ test "pythonic: the marker is required — prose that mentions a call is not one
     try testing.expect((try parseToolCalls(allocator, "Call get_weather(city='Paris') to do that.")) == null);
 }
 
-test "pythonic: nesting depth capped at 64 (64 accepted, 65 and 300 dropped cleanly)" {
+test "pythonic: nesting depth matches MAX_JSON_NESTING_DEPTH (127 inside args whole, 128 and 300 unreadable)" {
     const allocator = testing.allocator;
-    var ok64: std.ArrayList(u8) = .empty;
-    defer ok64.deinit(allocator);
-    try ok64.appendSlice(allocator, "<|tool_call_start|>[f(x=");
-    try ok64.appendNTimes(allocator, '[', 64);
-    try ok64.append(allocator, '1');
-    try ok64.appendNTimes(allocator, ']', 64);
-    try ok64.appendSlice(allocator, ")]<|tool_call_end|>");
-    const calls64 = (try parseToolCalls(allocator, ok64.items)).?;
-    defer freeParsedCalls(calls64);
-    try testing.expectEqual(@as(usize, 1), calls64.len);
+    const max_inner = json_text.MAX_JSON_NESTING_DEPTH - 1;
+    var ok_max: std.ArrayList(u8) = .empty;
+    defer ok_max.deinit(allocator);
+    try ok_max.appendSlice(allocator, "<|tool_call_start|>[f(x=");
+    try ok_max.appendNTimes(allocator, '[', max_inner);
+    try ok_max.append(allocator, '1');
+    try ok_max.appendNTimes(allocator, ']', max_inner);
+    try ok_max.appendSlice(allocator, ")]<|tool_call_end|>");
+    const calls_ok = (try parseToolCalls(allocator, ok_max.items)).?;
+    defer freeParsedCalls(calls_ok);
+    try testing.expectEqual(@as(usize, 1), calls_ok.len);
+    try testing.expectEqual(ReadStatus.whole, calls_ok[0].read);
 
-    for ([_]usize{ 65, 300 }) |depth| {
+    for ([_]usize{ max_inner + 1, 300 }) |depth| {
         var deep: std.ArrayList(u8) = .empty;
         defer deep.deinit(allocator);
         try deep.appendSlice(allocator, "<|tool_call_start|>[f(x=");
@@ -387,6 +432,9 @@ test "pythonic: nesting depth capped at 64 (64 accepted, 65 and 300 dropped clea
         try deep.append(allocator, '1');
         try deep.appendNTimes(allocator, ']', depth);
         try deep.appendSlice(allocator, ")]<|tool_call_end|>");
-        try testing.expect((try parseToolCalls(allocator, deep.items)) == null);
+        const calls = (try parseToolCalls(allocator, deep.items)) orelse return error.ExpectedUnreadableCall;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
     }
 }

@@ -6,6 +6,7 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const sanitizeToolName = @import("json_repair.zig").sanitizeToolName;
@@ -43,10 +44,24 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
             return .{
                 .name = allocator.dupe(u8, name) catch return null,
                 .arguments = allocator.dupe(u8, args_str) catch return null,
+                .read = .whole,
+                .span = .{ .start = 0, .end = content.len },
             };
         }
     } else |err| {
-        if (err == error.NestingTooDeep) return null;
+        if (err == error.NestingTooDeep) {
+            const name_owned = allocator.dupe(u8, name) catch return null;
+            const args_owned = allocator.dupe(u8, "{}") catch {
+                allocator.free(name_owned);
+                return null;
+            };
+            return .{
+                .name = name_owned,
+                .arguments = args_owned,
+                .read = .unreadable,
+                .span = .{ .start = 0, .end = content.len },
+            };
+        }
     }
 
     // Strict JSON failed — but the model may have emitted standard JSON with
@@ -61,19 +76,50 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
             allocator.free(arguments);
             return null;
         };
-        return .{ .name = name_owned, .arguments = arguments };
+        return .{ .name = name_owned, .arguments = arguments, .read = .repaired, .span = .{ .start = 0, .end = content.len } };
     }
 
     // Convert Gemma 4 custom format to JSON:
     // {key:<|"|>value<|"|>,key2:<|"|>value2<|"|>} → {"key":"value","key2":"value2"}
-    const json = convertGemma4ArgsToJson(allocator, args_str, input_truncated) orelse {
+    const conv = convertGemma4ArgsWithStatus(allocator, args_str, input_truncated) orelse {
         log.debug("  [tool-parse] convertGemma4ArgsToJson FAILED for: {s}\n", .{args_str[0..@min(args_str.len, 200)]});
         return null;
     };
+    const read_status: ReadStatus = if (conv.too_deep)
+        .unreadable
+    else if (conv.closed and !conv.cut)
+        .whole
+    else
+        .cut;
+    const args_out = if (conv.too_deep) blk_td: {
+        allocator.free(conv.json);
+        break :blk_td allocator.dupe(u8, "{}") catch return null;
+    } else conv.json;
     return .{
-        .name = allocator.dupe(u8, name) catch return null,
-        .arguments = json,
+        .name = allocator.dupe(u8, name) catch {
+            allocator.free(args_out);
+            return null;
+        },
+        .arguments = args_out,
+        .read = read_status,
+        .span = .{ .start = 0, .end = content.len },
     };
+}
+
+const Gemma4ConvResult = struct {
+    json: []const u8,
+    closed: bool,
+    cut: bool,
+    too_deep: bool,
+};
+
+fn convertGemma4ArgsToJson(allocator: std.mem.Allocator, input: []const u8, input_truncated: bool) ?[]const u8 {
+    const res = convertGemma4ArgsWithStatus(allocator, input, input_truncated) orelse return null;
+    if (res.too_deep) {
+        allocator.free(res.json);
+        return null;
+    }
+    return res.json;
 }
 
 /// Convert Gemma 4's custom key-value format to JSON.
@@ -85,19 +131,27 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
 /// recursively — see `convertGemma4Value`. Nested structures that already use
 /// valid JSON (regular `"…"` strings, numbers, bools, null) pass through
 /// unchanged. The args are always an object, with or without a literal `{…}`.
-fn convertGemma4ArgsToJson(allocator: std.mem.Allocator, input: []const u8, input_truncated: bool) ?[]const u8 {
+fn convertGemma4ArgsWithStatus(allocator: std.mem.Allocator, input: []const u8, input_truncated: bool) ?Gemma4ConvResult {
     var result = std.ArrayList(u8).empty;
     errdefer result.deinit(allocator);
     // `cut` = the truncation landed INSIDE a value somewhere below; the pair
     // holding it has already been rolled back (fragment values never ship).
     var cut = false;
-    _ = convertGemma4Object(allocator, &result, input, 0, 0, input_truncated, &cut) orelse return null;
-    return result.toOwnedSlice(allocator) catch return null;
+    var closed = false;
+    var too_deep = false;
+    const pos_opt = convertGemma4Object(allocator, &result, input, 0, 0, input_truncated, &cut, &closed, &too_deep);
+    if (too_deep) {
+        result.deinit(allocator);
+        return .{ .json = allocator.dupe(u8, "{}") catch return null, .closed = false, .cut = false, .too_deep = true };
+    }
+    if (pos_opt == null) return null;
+    const json = result.toOwnedSlice(allocator) catch return null;
+    return .{ .json = json, .closed = closed, .cut = cut, .too_deep = false };
 }
 
 const gemma4_str_delim = "<|\"|>";
-/// Recursion-depth guard against adversarial deeply-nested model output.
-const gemma4_max_depth = 64;
+/// Recursion-depth guard matching the unified JSON nesting bound (`depth = 0` is the root args object).
+const gemma4_max_depth: usize = json_text.MAX_JSON_NESTING_DEPTH;
 
 fn gemma4SkipWs(body: []const u8, start: usize) usize {
     var pos = start;
@@ -132,8 +186,13 @@ fn convertGemma4Object(
     depth: usize,
     input_truncated: bool,
     cut: *bool,
+    out_closed: ?*bool,
+    too_deep: *bool,
 ) ?usize {
-    if (depth >= gemma4_max_depth) return null;
+    if (depth >= gemma4_max_depth) {
+        too_deep.* = true;
+        return null;
+    }
     var pos = gemma4SkipWs(body, start);
     if (pos < body.len and body[pos] == '{') pos += 1;
     result.append(allocator, '{') catch return null;
@@ -174,7 +233,7 @@ fn convertGemma4Object(
         appendJsonString(allocator, result, key) catch return null;
         result.append(allocator, ':') catch return null;
 
-        pos = convertGemma4Value(allocator, result, body, pos, depth, input_truncated, cut) orelse return null;
+        pos = convertGemma4Value(allocator, result, body, pos, depth, input_truncated, cut, too_deep) orelse return null;
 
         // The truncation landed INSIDE this value — it is a fragment (partial
         // file content, partial url) and must never ship as a real argument
@@ -207,6 +266,7 @@ fn convertGemma4Object(
     // exempt: pairs completed before the cut are intact values and survive —
     // only the value holding the cut drops.
     if (input_truncated and depth > 0 and !closed) cut.* = true;
+    if (out_closed) |oc| oc.* = closed;
 
     result.append(allocator, '}') catch return null;
     return pos;
@@ -222,8 +282,12 @@ fn convertGemma4Array(
     depth: usize,
     input_truncated: bool,
     cut: *bool,
+    too_deep: *bool,
 ) ?usize {
-    if (depth >= gemma4_max_depth) return null;
+    if (depth >= gemma4_max_depth) {
+        too_deep.* = true;
+        return null;
+    }
     var pos = start + 1; // consume '['
     result.append(allocator, '[') catch return null;
 
@@ -239,7 +303,7 @@ fn convertGemma4Array(
         }
         if (!first) result.append(allocator, ',') catch return null;
         first = false;
-        pos = convertGemma4Value(allocator, result, body, pos, depth, input_truncated, cut) orelse return null;
+        pos = convertGemma4Value(allocator, result, body, pos, depth, input_truncated, cut, too_deep) orelse return null;
         // Fragment below: stop consuming; the parent object rolls the whole
         // container pair back, so no local cleanup is needed.
         if (cut.*) break;
@@ -265,6 +329,7 @@ fn convertGemma4Value(
     depth: usize,
     input_truncated: bool,
     cut: *bool,
+    too_deep: *bool,
 ) ?usize {
     var pos = gemma4SkipWs(body, start);
     if (pos >= body.len) {
@@ -311,6 +376,10 @@ fn convertGemma4Value(
             pos + e + gemma4_str_delim.len
         else
             body.len;
+        if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+            too_deep.* = true;
+            return null;
+        }
         appendJsonString(allocator, result, value) catch return null;
         return pos;
     }
@@ -341,8 +410,8 @@ fn convertGemma4Value(
         return end;
     }
 
-    if (body[pos] == '{') return convertGemma4Object(allocator, result, body, pos, depth + 1, input_truncated, cut);
-    if (body[pos] == '[') return convertGemma4Array(allocator, result, body, pos, depth + 1, input_truncated, cut);
+    if (body[pos] == '{') return convertGemma4Object(allocator, result, body, pos, depth + 1, input_truncated, cut, null, too_deep);
+    if (body[pos] == '[') return convertGemma4Array(allocator, result, body, pos, depth + 1, input_truncated, cut, too_deep);
 
     // Bare value — a JSON literal (number/bool/null) terminates at the
     // enclosing separator and is emitted verbatim.
@@ -488,6 +557,7 @@ test "parseToolCalls Gemma 4 truncated (no closing tag)" {
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("browse", calls[0].name);
+    try testing.expectEqual(ReadStatus.whole, calls[0].read);
     // Should have parsed at least the action argument
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
@@ -514,6 +584,7 @@ test "parseToolCalls Gemma 4 truncated mid-value drops the partial value" {
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("browse", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("navigate", parsed.value.object.get("action").?.string);
@@ -541,6 +612,7 @@ test "parseToolCalls Gemma 4 loop-stop truncated content dropped, name recovered
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value == .object);
@@ -566,6 +638,7 @@ test "parseToolCalls Gemma 4 truncated content after a complete path keeps path,
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("plang/php.html", parsed.value.object.get("path").?.string);
@@ -588,6 +661,7 @@ test "parseToolCalls Gemma 4 bare rich value truncated at end-of-body is dropped
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("content") == null);
@@ -610,6 +684,7 @@ test "parseToolCalls Gemma 4 truncated edits container dropped, complete path ke
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("edit", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("a.sh", parsed.value.object.get("path").?.string);
@@ -674,6 +749,7 @@ test "parseToolCalls Gemma 4 JSON-style truncated string value is dropped" {
     }
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("plang/php.html", parsed.value.object.get("path").?.string);

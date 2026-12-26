@@ -7,6 +7,7 @@ const testing = std.testing;
 const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
 const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
@@ -21,13 +22,18 @@ fn isValidToolName(name: []const u8) bool {
     return true;
 }
 
+const NormalizedArgs = struct {
+    json: []u8,
+    repaired: bool,
+};
+
 /// Normalize a JSON object string (re-validating or applying loose repair) into owned bytes.
-fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) (std.mem.Allocator.Error || error{NestingTooDeep})!?[]u8 {
+fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) (std.mem.Allocator.Error || error{NestingTooDeep})!?NormalizedArgs {
     const candidate = unwrapDoubleBraces(std.mem.trim(u8, raw, " \t\r\n"));
     if (candidate.len == 0) return null;
     if (json_text.parseFromSlice(std.json.Value, allocator, candidate, .{})) |p| {
         defer p.deinit();
-        if (p.value == .object) return try allocator.dupe(u8, candidate);
+        if (p.value == .object) return .{ .json = try allocator.dupe(u8, candidate), .repaired = false };
         return null;
     } else |err| {
         if (err == error.NestingTooDeep) return error.NestingTooDeep;
@@ -36,7 +42,7 @@ fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) (std.mem.All
     defer allocator.free(repaired);
     if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |p| {
         defer p.deinit();
-        if (p.value == .object) return try allocator.dupe(u8, repaired);
+        if (p.value == .object) return .{ .json = try allocator.dupe(u8, repaired), .repaired = true };
     } else |err| {
         if (err == error.NestingTooDeep) return error.NestingTooDeep;
     }
@@ -232,16 +238,33 @@ pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
             if (balancedJsonObject(after)) |obj| {
                 const args_opt = normalizeJsonArgs(allocator, obj) catch |err| switch (err) {
                     error.NestingTooDeep => {
+                        const name_owned = try allocator.dupe(u8, name);
+                        errdefer allocator.free(name_owned);
+                        const args_owned = try allocator.dupe(u8, "{}");
+                        errdefer allocator.free(args_owned);
+                        try calls.append(allocator, .{
+                            .name = name_owned,
+                            .arguments = args_owned,
+                            .read = .unreadable,
+                            .span = .{ .start = open_pos, .end = after_off + obj.len },
+                            .inferred = false,
+                        });
                         pos = after_off + obj.len;
                         continue;
                     },
                     error.OutOfMemory => return error.OutOfMemory,
                 };
-                if (args_opt) |args_owned| {
-                    errdefer allocator.free(args_owned);
+                if (args_opt) |norm| {
+                    errdefer allocator.free(norm.json);
                     const name_owned = try allocator.dupe(u8, name);
                     errdefer allocator.free(name_owned);
-                    try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+                    try calls.append(allocator, .{
+                        .name = name_owned,
+                        .arguments = norm.json,
+                        .read = if (norm.repaired) .repaired else .whole,
+                        .span = .{ .start = open_pos, .end = after_off + obj.len },
+                        .inferred = false,
+                    });
                     pos = after_off + obj.len;
                     continue;
                 }
@@ -263,28 +286,52 @@ pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
         if (bounded.len > 0) {
             const args_opt = normalizeJsonArgs(allocator, bounded) catch |err| switch (err) {
                 error.NestingTooDeep => {
+                    const name_owned = try allocator.dupe(u8, name);
+                    errdefer allocator.free(name_owned);
+                    const args_owned = try allocator.dupe(u8, "{}");
+                    errdefer allocator.free(args_owned);
+                    try calls.append(allocator, .{
+                        .name = name_owned,
+                        .arguments = args_owned,
+                        .read = .unreadable,
+                        .span = .{ .start = open_pos, .end = slice_end },
+                        .inferred = false,
+                    });
                     pos = slice_end;
                     continue;
                 },
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            if (args_opt) |args_owned| {
-                errdefer allocator.free(args_owned);
+            if (args_opt) |norm| {
+                errdefer allocator.free(norm.json);
                 const name_owned = try allocator.dupe(u8, name);
                 errdefer allocator.free(name_owned);
-                try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+                try calls.append(allocator, .{
+                    .name = name_owned,
+                    .arguments = norm.json,
+                    .read = if (norm.repaired) .repaired else .whole,
+                    .span = .{ .start = open_pos, .end = slice_end },
+                    .inferred = false,
+                });
                 pos = slice_end;
                 continue;
             }
         }
 
-        // Truncated call after `[ARGS]` (or unclosed `{`): salvage tool name with empty `{}` args.
+        // Truncated call after `[ARGS]` (or unclosed `{`): salvage tool name with empty `{}` args,
+        // tagged `.cut` so post-parser owners never execute invented arguments.
         if (has_explicit_args or std.mem.startsWith(u8, after, "{")) {
             const name_owned = try allocator.dupe(u8, name);
             errdefer allocator.free(name_owned);
             const args_owned = try allocator.dupe(u8, "{}");
             errdefer allocator.free(args_owned);
-            try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+            try calls.append(allocator, .{
+                .name = name_owned,
+                .arguments = args_owned,
+                .read = .cut,
+                .span = .{ .start = open_pos, .end = slice_end },
+                .inferred = false,
+            });
             pos = slice_end;
             continue;
         }
@@ -348,6 +395,7 @@ test "parseMistralToolCalls: truncated call salvages name with empty args" {
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
 }
 
 test "parseMistralToolCalls: empty args immediately before next call preserves both calls" {
@@ -537,32 +585,41 @@ test "parseToolCalls: truncated quoted [TOOL_CALLS] prefixes and prose tag befor
     }
 }
 
-test "parseMistralToolCalls: over-deep JSON args drop cleanly instead of salvaging {}" {
+test "parseMistralToolCalls: over-deep JSON args are marked unreadable and preserve siblings" {
     const allocator = testing.allocator;
     const open130: [130]u8 = @splat('[');
     const close130: [130]u8 = @splat(']');
 
-    // Balanced over-deep args: dropped (null), never salvaged as edit_file + {}.
+    // Balanced over-deep args: marked `.unreadable`, never executable.
     {
         const text = "[TOOL_CALLS]edit_file[ARGS]{\"edits\":" ++ open130 ++ close130 ++ "}";
-        const calls = try parseToolCalls(allocator, text);
-        defer if (calls) |c| freeParsedCalls(c);
-        try testing.expect(calls == null);
+        const calls = (try parseToolCalls(allocator, text)) orelse return error.ExpectedUnreadableCall;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
+        try testing.expectEqual(@as(usize, 0), calls[0].span.start);
+        try testing.expectEqual(text.len, calls[0].span.end);
     }
-    // Unclosed over-deep args: dropped (null), never salvaged as edit_file + {}.
+    // Unclosed over-deep args: marked `.unreadable`, never executable.
     {
         const text = "[TOOL_CALLS]edit_file[ARGS]{\"edits\":" ++ open130;
-        const calls = try parseToolCalls(allocator, text);
-        defer if (calls) |c| freeParsedCalls(c);
-        try testing.expect(calls == null);
+        const calls = (try parseToolCalls(allocator, text)) orelse return error.ExpectedUnreadableCall;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
+        try testing.expectEqual(@as(usize, 0), calls[0].span.start);
+        try testing.expectEqual(text.len, calls[0].span.end);
     }
-    // Over-deep call followed by a valid sibling: skips the over-deep call, keeps sibling.
+    // Over-deep call followed by a valid sibling: marks first unreadable, keeps sibling whole.
     {
         const text = "[TOOL_CALLS]edit_file[ARGS]{\"edits\":" ++ open130 ++ close130 ++ "}[TOOL_CALLS]read_file[ARGS]{\"path\":\"a\"}";
         const calls = (try parseToolCalls(allocator, text)) orelse return error.ExpectedSibling;
         defer freeParsedCalls(calls);
-        try testing.expectEqual(@as(usize, 1), calls.len);
-        try testing.expectEqualStrings("read_file", calls[0].name);
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
+        try testing.expectEqualStrings("edit_file", calls[0].name);
+        try testing.expectEqual(ReadStatus.whole, calls[1].read);
+        try testing.expectEqualStrings("read_file", calls[1].name);
     }
     // Boundary control: depth 128 (`{` + 127 `[`) parses cleanly.
     {
@@ -572,6 +629,7 @@ test "parseMistralToolCalls: over-deep JSON args drop cleanly instead of salvagi
         const calls = (try parseToolCalls(allocator, text)) orelse return error.ExpectedBoundaryCall;
         defer freeParsedCalls(calls);
         try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.whole, calls[0].read);
         try testing.expectEqualStrings("edit_file", calls[0].name);
     }
 }

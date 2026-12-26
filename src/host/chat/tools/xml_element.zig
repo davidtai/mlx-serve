@@ -4,6 +4,7 @@ const std = @import("std");
 const json_text = @import("../../../sdk/util/json_text.zig");
 
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 
 /// DSV4-Flash XML-element tool form: the body of a `<tool_calls>`-style
@@ -54,7 +55,9 @@ pub fn parseXmlElementTagToolCall(
     const body_start = name_end + 1;
     const close_rel = std.mem.indexOf(u8, slice[body_start..], close_tag) orelse return null;
     const body = slice[body_start .. body_start + close_rel];
-    const args = parseXmlElementArgsJson(allocator, body) orelse blk: {
+    var read: ReadStatus = .whole;
+    var too_deep = false;
+    const args = parseXmlElementArgsJson(allocator, body, &too_deep) orelse blk: {
         // JSON-args body variant of the same form, also captured live:
         // `<tool_write>\n{"path": …, "content": …}\n</tool_write>`. The whole
         // object IS the args. The trimmed body must START with `{` so prose
@@ -62,18 +65,26 @@ pub fn parseXmlElementTagToolCall(
         const trimmed = std.mem.trim(u8, body, " \t\n\r");
         if (trimmed.len == 0 or trimmed[0] != '{') return null;
         const json_body = balancedJsonObject(trimmed) orelse return null;
-        const parsed = json_text.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch return null;
+        const parsed = json_text.parseFromSlice(std.json.Value, allocator, json_body, .{}) catch |err| {
+            if (err == error.NestingTooDeep) {
+                read = .unreadable;
+                break :blk allocator.dupe(u8, "{}") catch return null;
+            }
+            return null;
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         break :blk allocator.dupe(u8, json_body) catch return null;
     };
+    if (too_deep) read = .unreadable;
     const name_owned = allocator.dupe(u8, tool_name) catch {
         allocator.free(args);
         return null;
     };
+    const consumed = body_start + close_rel + close_tag.len;
     return .{
-        .call = .{ .name = name_owned, .arguments = args },
-        .consumed = body_start + close_rel + close_tag.len,
+        .call = .{ .name = name_owned, .arguments = args, .read = read, .span = .{ .start = 0, .end = consumed } },
+        .consumed = consumed,
     };
 }
 
@@ -83,7 +94,7 @@ pub fn parseXmlElementTagToolCall(
 /// value. Returns null unless every non-whitespace byte belongs to an element
 /// and at least one element is present — a plain-text body must never
 /// produce arguments.
-fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8) ?[]u8 {
+fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, too_deep: *bool) ?[]u8 {
     var args_map: std.json.ObjectMap = .empty;
     defer args_map.deinit(allocator);
     var count: usize = 0;
@@ -102,11 +113,16 @@ fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8) ?[]u8
         if (key.len + 3 > close_buf.len) return null;
         const close_tag = std.fmt.bufPrint(&close_buf, "</{s}>", .{key}) catch return null;
         const rel = std.mem.indexOf(u8, body[val_start..], close_tag) orelse return null;
-        args_map.put(allocator, key, .{ .string = body[val_start .. val_start + rel] }) catch return null;
+        const val = body[val_start .. val_start + rel];
+        if (json_text.isOverDeepJsonContainer(val, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+            too_deep.* = true;
+        }
+        args_map.put(allocator, key, .{ .string = val }) catch return null;
         count += 1;
         i = val_start + rel + close_tag.len;
     }
     if (count == 0) return null;
+    if (too_deep.*) return allocator.dupe(u8, "{}") catch null;
     return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{}) catch null;
 }
 
@@ -141,6 +157,7 @@ pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?
     var name: ?[]const u8 = null;
     var args_map: std.json.ObjectMap = .empty;
     defer args_map.deinit(allocator);
+    var too_deep = false;
 
     var i: usize = 0;
     while (i < body.len) {
@@ -166,15 +183,26 @@ pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?
             if (trimmed_name.len == 0) return null;
             name = trimmed_name;
         } else {
+            if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+                too_deep = true;
+            }
             args_map.put(allocator, key, .{ .string = value }) catch return null;
         }
     }
 
     const n = name orelse return null;
-    const args_str = std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{}) catch return null;
+    const args_str = if (too_deep)
+        (allocator.dupe(u8, "{}") catch return null)
+    else
+        (std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{}) catch return null);
     const name_owned = allocator.dupe(u8, n) catch {
         allocator.free(args_str);
         return null;
     };
-    return .{ .name = name_owned, .arguments = args_str };
+    return .{
+        .name = name_owned,
+        .arguments = args_str,
+        .read = if (too_deep) .unreadable else .whole,
+        .span = .{ .start = 0, .end = body.len },
+    };
 }

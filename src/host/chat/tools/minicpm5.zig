@@ -5,6 +5,8 @@ const testing = std.testing;
 
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
+const json_text = @import("../../../sdk/util/json_text.zig");
 const stripHermesValueFraming = @import("hermes.zig").stripHermesValueFraming;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
@@ -68,21 +70,32 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
         defer args_map.deinit(allocator);
 
         var pscan: usize = 0;
+        var param_truncated = false;
+        var too_deep = false;
         while (std.mem.indexOfPos(u8, body, pscan, "<param")) |pp| {
             const p_after = pp + "<param".len;
             if (p_after >= body.len or !std.ascii.isWhitespace(body[p_after])) {
                 pscan = p_after;
                 continue;
             }
-            const p_tag_end = std.mem.indexOfScalarPos(u8, body, p_after, '>') orelse break;
+            const p_tag_end = std.mem.indexOfScalarPos(u8, body, p_after, '>') orelse {
+                param_truncated = true;
+                break;
+            };
             const p_open_tag = body[p_after..p_tag_end];
             const p_name = miniCpm5AttrValue(p_open_tag, "name") orelse {
                 pscan = p_tag_end + 1;
                 continue;
             };
             const p_val_start = p_tag_end + 1;
-            const p_close_pos = miniCpm5FindCloseTag(body, p_val_start, "</param>") orelse break;
+            const p_close_pos = miniCpm5FindCloseTag(body, p_val_start, "</param>") orelse {
+                param_truncated = true;
+                break;
+            };
             const value = miniCpm5ParamValue(body[p_val_start..p_close_pos]);
+            if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+                too_deep = true;
+            }
 
             if (p_name.len > 0 and args_map.getEntry(p_name) == null) {
                 try args_map.put(allocator, p_name, .{ .string = value });
@@ -115,13 +128,31 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
             continue;
         }
 
-        const args_str = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
+        const args_str = if (too_deep)
+            try allocator.dupe(u8, "{}")
+        else
+            try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = args_map }, .{});
         errdefer allocator.free(args_str);
         const name_owned = try allocator.dupe(u8, fn_name);
         errdefer allocator.free(name_owned);
-        try calls.append(allocator, .{ .name = name_owned, .arguments = args_str });
+        const next_pos = if (close_pos) |cp| cp + "</function>".len else text.len;
+        const trailing_clean = !param_truncated and std.mem.trim(u8, body[pscan..], " \t\r\n").len == 0;
+        const read_status: ReadStatus = if (too_deep)
+            .unreadable
+        else if (close_pos != null and !param_truncated)
+            .whole
+        else if (close_pos == null and !param_truncated and args_map.count() > 0 and trailing_clean)
+            .open
+        else
+            .cut;
+        try calls.append(allocator, .{
+            .name = name_owned,
+            .arguments = args_str,
+            .read = read_status,
+            .span = .{ .start = p, .end = next_pos },
+        });
 
-        pos = if (close_pos) |cp| cp + "</function>".len else text.len;
+        pos = next_pos;
     }
 }
 

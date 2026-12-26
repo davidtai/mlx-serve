@@ -12,6 +12,7 @@ const HARMONY_CALL_TAG = @import("../reasoning/harmony.zig").HARMONY_CALL_TAG;
 const museIsRecipientChar = @import("../reasoning/muse.zig").museIsRecipientChar;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const inklingTrailingNameRun = @import("inkling.zig").inklingTrailingNameRun;
 const dsmlAttr = @import("dsml.zig").dsmlAttr;
@@ -96,16 +97,38 @@ pub fn parseHarmonyToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
         for ([_][]const u8{ HARMONY_CALL_TAG, HARMONY_END_TAG, HARMONY_RETURN_TAG }) |tag| {
             if (std.mem.indexOf(u8, body, tag)) |e| body = body[0..e];
         }
-        const args_src = balancedJsonObject(std.mem.trim(u8, body, " \n\t\r")) orelse "{}";
-        if (!json_text.checkNestingDepth(args_src, json_text.MAX_JSON_NESTING_DEPTH)) {
-            if (next == null) break;
-            continue;
+        const body_trimmed = std.mem.trim(u8, body, " \n\t\r");
+        const balanced_opt = balancedJsonObject(body_trimmed);
+        var read: ReadStatus = .cut;
+        var args_src: []const u8 = "{}";
+        if (balanced_opt) |obj| {
+            if (!json_text.checkNestingDepth(obj, json_text.MAX_JSON_NESTING_DEPTH)) {
+                read = .unreadable;
+            } else if (json_text.parseFromSlice(std.json.Value, allocator, obj, .{})) |p| {
+                defer p.deinit();
+                if (p.value == .object) {
+                    args_src = obj;
+                    read = .whole;
+                } else {
+                    read = .unreadable;
+                }
+            } else |_| {
+                read = .unreadable;
+            }
+        } else if (!json_text.checkNestingDepth(body_trimmed, json_text.MAX_JSON_NESTING_DEPTH)) {
+            read = .unreadable;
         }
 
         const name = try allocator.dupe(u8, name_slice);
         errdefer allocator.free(name);
         const arguments = try allocator.dupe(u8, args_src);
-        try calls.append(allocator, .{ .name = name, .arguments = arguments, .inferred = false });
+        try calls.append(allocator, .{
+            .name = name,
+            .arguments = arguments,
+            .read = read,
+            .inferred = false,
+            .span = .{ .start = seg_start, .end = seg_end },
+        });
 
         if (next == null) break;
     }
@@ -139,17 +162,30 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         }
 
         var args_json: ?[]const u8 = null;
+        var read: ReadStatus = .cut;
         if (std.mem.indexOfScalar(u8, seg, '>')) |te| {
             const body_all = seg[te + 1 ..];
-            const body_end = std.mem.indexOf(u8, body_all, d.invoke_close) orelse body_all.len;
+            const close_rel = std.mem.indexOf(u8, body_all, d.invoke_close);
+            const body_end = close_rel orelse body_all.len;
             // An inferred opener with no parameter and no close is prose, as `bareInvokeMarkupCut` reads it.
-            if (d.inferred and body_end == body_all.len and std.mem.indexOf(u8, body_all, d.param) == null) {
+            if (d.inferred and close_rel == null and std.mem.indexOf(u8, body_all, d.param) == null) {
                 pos = after_tag;
                 continue;
             }
-            args_json = try invokeParamsToJson(allocator, body_all[0..body_end], d);
-            pos = if (body_end < body_all.len)
-                after_tag + te + 1 + body_end + d.invoke_close.len
+            const pr = try invokeParamsToJson(allocator, body_all[0..body_end], d);
+            args_json = if (pr.too_deep) null else pr.json;
+            if (pr.too_deep) {
+                if (pr.json) |j| allocator.free(j);
+                read = .unreadable;
+            } else if (close_rel != null and !pr.truncated) {
+                read = .whole;
+            } else if (close_rel == null and pr.found and !pr.truncated and pr.trailing_clean) {
+                read = .open;
+            } else {
+                read = .cut;
+            }
+            pos = if (close_rel) |cr|
+                after_tag + te + 1 + cr + d.invoke_close.len
             else
                 text.len; // truncated body — completed params already salvaged
         } else {
@@ -160,27 +196,46 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         const name = try allocator.dupe(u8, name_slice);
         errdefer allocator.free(name);
         const arguments = args_json orelse try allocator.dupe(u8, "{}");
-        try calls.append(allocator, .{ .name = name, .arguments = arguments, .inferred = d.inferred });
+        try calls.append(allocator, .{
+            .name = name,
+            .arguments = arguments,
+            .read = read,
+            .inferred = d.inferred,
+            .span = .{ .start = inv, .end = pos },
+        });
     }
 }
+
+const InvokeParamsResult = struct {
+    json: ?[]const u8,
+    found: bool,
+    truncated: bool,
+    trailing_clean: bool,
+    too_deep: bool,
+};
 
 /// Assemble `<atem:parameter name="k">v</atem:parameter>` runs into a JSON
 /// object string. A value that parses as COMPLETE JSON keeps its spelled type
 /// (bare `<invoke>`: only true/false/null/numbers, as in Hermes XML); everything
 /// else is a raw string, exact bytes. Keys are escaped + deduped
 /// (last wins) via ObjectMap+Stringify, so emitted arguments are ALWAYS valid
-/// JSON. Returns null when no complete parameter was found.
-fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d: InvokeDialect) !?[]const u8 {
+/// JSON. Returns null json when no complete parameter was found.
+fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d: InvokeDialect) !InvokeParamsResult {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
     var map: std.json.ObjectMap = .empty;
     var pos: usize = 0;
     var found = false;
+    var truncated = false;
+    var too_deep = false;
     while (std.mem.indexOfPos(u8, body, pos, d.param)) |p| {
         const after = p + d.param.len;
         const seg = body[after..];
-        const te = std.mem.indexOfScalar(u8, seg, '>') orelse break; // truncated open tag
+        const te = std.mem.indexOfScalar(u8, seg, '>') orelse {
+            truncated = true;
+            break; // truncated open tag
+        };
         const pname = dsmlAttr(seg[0 .. te + 1], "name") orelse {
             pos = after;
             continue;
@@ -189,8 +244,14 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
         // The value runs to the CONFIRMED closing tag — rich values with
         // newlines/quotes/`<` survive; no close by end of text = fragment,
         // dropped.
-        const vend_rel = std.mem.indexOf(u8, body[vstart..], d.param_close) orelse break;
+        const vend_rel = std.mem.indexOf(u8, body[vstart..], d.param_close) orelse {
+            truncated = true;
+            break;
+        };
         const raw = body[vstart .. vstart + vend_rel];
+        if (json_text.isOverDeepJsonContainer(raw, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+            too_deep = true;
+        }
         const typed = d.json_values or isJsonLiteral(std.mem.trim(u8, raw, " \t\r\n"));
         const v: std.json.Value = if (!typed) .{ .string = raw } else json_text.parseFromSliceLeakyMaxDepth(
             std.json.Value,
@@ -199,12 +260,28 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
             .{},
             json_text.MAX_JSON_NESTING_DEPTH - 1,
         ) catch std.json.Value{ .string = raw };
+        if (v == .string and json_text.isOverDeepJsonContainer(v.string, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
+            too_deep = true;
+        }
         try map.put(aa, pname, v);
         found = true;
         pos = vstart + vend_rel + d.param_close.len;
     }
-    if (!found) return null;
-    return try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = map }, .{});
+    const trailing_clean = !truncated and std.mem.trim(u8, body[pos..], " \t\r\n").len == 0;
+    if (!found) return .{
+        .json = null,
+        .found = false,
+        .truncated = truncated,
+        .trailing_clean = trailing_clean,
+        .too_deep = too_deep,
+    };
+    return .{
+        .json = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = map }, .{}),
+        .found = true,
+        .truncated = truncated,
+        .trailing_clean = trailing_clean,
+        .too_deep = too_deep,
+    };
 }
 
 // ── tests ──
@@ -263,6 +340,7 @@ test "parseHarmonyToolCalls: truncated arguments ship NAME + {}, never a fragmen
     try std.testing.expectEqual(@as(usize, 1), calls.items.len);
     try std.testing.expectEqualStrings("search", calls.items[0].name);
     try std.testing.expectEqualStrings("{}", calls.items[0].arguments);
+    try std.testing.expectEqual(ReadStatus.cut, calls.items[0].read);
 }
 
 test "parseHarmonyToolCalls: analysis and final segments are NOT tool calls" {
@@ -352,6 +430,7 @@ test "parseAtemToolCalls: truncation salvages NAME + completed params, never fra
         }
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("weather.get", calls[0].name);
+        try testing.expectEqual(ReadStatus.cut, calls[0].read);
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings("Paris", parsed.value.object.get("city").?.string);
@@ -371,6 +450,7 @@ test "parseAtemToolCalls: truncation salvages NAME + completed params, never fra
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("weather.get", calls[0].name);
         try testing.expectEqualStrings("{}", calls[0].arguments);
+        try testing.expectEqual(ReadStatus.cut, calls[0].read);
     }
 }
 
@@ -403,18 +483,35 @@ test "parseToolCalls: a bare <invoke> in prose or inside another dialect's value
     try testing.expect(!calls[0].inferred);
 }
 
-test "parseAtemToolCalls: deeply nested parameter value stays a string" {
+test "parseAtemToolCalls: deeply nested parameter value is marked unreadable" {
     const allocator = testing.allocator;
-    var deep: std.ArrayList(u8) = .empty;
-    defer deep.deinit(allocator);
-    try deep.appendSlice(allocator, "<atem:calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">");
-    try deep.appendNTimes(allocator, '[', 300);
-    try deep.appendNTimes(allocator, ']', 300);
-    try deep.appendSlice(allocator, "</atem:parameter></atem:invoke></atem:calls>");
-    const calls = (try parseToolCalls(allocator, deep.items)).?;
-    defer freeParsedCalls(calls);
-    try testing.expectEqual(@as(usize, 1), calls.len);
-    const parsed = try json_text.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
-    defer parsed.deinit();
-    try testing.expect(parsed.value.object.get("edits").? == .string);
+    // Boundary: depth 127 inside the outer arguments object (total depth 128) is `.whole`.
+    {
+        var ok127: std.ArrayList(u8) = .empty;
+        defer ok127.deinit(allocator);
+        try ok127.appendSlice(allocator, "<atem:calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">");
+        try ok127.appendNTimes(allocator, '[', 127);
+        try ok127.appendNTimes(allocator, ']', 127);
+        try ok127.appendSlice(allocator, "</atem:parameter></atem:invoke></atem:calls>");
+        const calls = (try parseToolCalls(allocator, ok127.items)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.whole, calls[0].read);
+        const parsed = try json_text.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expect(parsed.value.object.get("edits").? == .array);
+    }
+    // Over-deep: depth 128 and 300 are `.unreadable` (never executable).
+    for ([_]usize{ 128, 300 }) |depth| {
+        var deep: std.ArrayList(u8) = .empty;
+        defer deep.deinit(allocator);
+        try deep.appendSlice(allocator, "<atem:calls><atem:invoke name=\"edit_file\"><atem:parameter name=\"edits\">");
+        try deep.appendNTimes(allocator, '[', depth);
+        try deep.appendNTimes(allocator, ']', depth);
+        try deep.appendSlice(allocator, "</atem:parameter></atem:invoke></atem:calls>");
+        const calls = (try parseToolCalls(allocator, deep.items)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
+    }
 }

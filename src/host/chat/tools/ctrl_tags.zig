@@ -6,12 +6,15 @@ const testing = std.testing;
 const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
 const CTRL_TOOL_CLOSE = @import("../reasoning/think_tags.zig").CTRL_TOOL_CLOSE;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
-const truncatedJsonCallName = @import("json_infer.zig").truncatedJsonCallName;
+const truncatedJsonCallNameUnchecked = @import("json_infer.zig").truncatedJsonCallNameUnchecked;
 const tryParseJsonToolCall = @import("json_repair.zig").tryParseJsonToolCall;
+const tryParseJsonToolCallWithMode = @import("json_repair.zig").tryParseJsonToolCallWithMode;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+const json_text = @import("../../../sdk/util/json_text.zig");
 
 /// Parse `<ctrl3>{"name":"...","arguments":{...}}<ctrl4>` tool calls from `text`.
 /// Uses string-aware brace balancing before searching for `<ctrl4>`, so literal
@@ -26,13 +29,15 @@ pub fn parseCtrlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
         if (std.mem.startsWith(u8, after, "{")) {
             if (balancedJsonObject(after)) |obj| {
                 const candidate = unwrapDoubleBraces(obj);
-                if (tryParseJsonToolCall(allocator, candidate)) |tc| {
-                    try calls.append(allocator, tc);
+                if (tryParseJsonToolCallWithMode(allocator, candidate, false)) |tc_in| {
+                    var tc = tc_in;
                     var next_pos = after_off + obj.len;
                     const rest = std.mem.trimStart(u8, text[next_pos..], " \t\n\r");
                     if (std.mem.startsWith(u8, rest, CTRL_TOOL_CLOSE)) {
                         next_pos = text.len - rest.len + CTRL_TOOL_CLOSE.len;
                     }
+                    tc.span = .{ .start = open_pos, .end = next_pos };
+                    try calls.append(allocator, tc);
                     pos = next_pos;
                     continue;
                 }
@@ -44,20 +49,29 @@ pub fn parseCtrlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
         if (std.mem.indexOfPos(u8, text, body_start, CTRL_TOOL_CLOSE)) |close_pos| {
             const raw = std.mem.trim(u8, text[body_start..close_pos], " \t\n\r");
             const candidate = unwrapDoubleBraces(balancedJsonObject(raw) orelse raw);
-            if (tryParseJsonToolCall(allocator, candidate)) |tc| {
+            if (tryParseJsonToolCallWithMode(allocator, candidate, true)) |tc_in| {
+                var tc = tc_in;
+                tc.span = .{ .start = open_pos, .end = close_pos + CTRL_TOOL_CLOSE.len };
                 try calls.append(allocator, tc);
             }
             pos = close_pos + CTRL_TOOL_CLOSE.len;
             continue;
         }
 
-        // No `<ctrl4>` close: truncated call — salvage the top-level tool name
-        // with empty `{}` args so clients can retry cleanly without partial data.
-        if (truncatedJsonCallName(after)) |name| {
+        // No `<ctrl4>` close: truncated or over-deep call — tagged `.cut` / `.unreadable`
+        // so post-parser owners never execute it.
+        if (truncatedJsonCallNameUnchecked(after)) |name| {
             const name_owned = try allocator.dupe(u8, name);
             errdefer allocator.free(name_owned);
             const args_owned = try allocator.dupe(u8, "{}");
-            try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+            const over_deep = !json_text.checkNestingDepth(after, json_text.MAX_JSON_NESTING_DEPTH);
+            try calls.append(allocator, .{
+                .name = name_owned,
+                .arguments = args_owned,
+                .read = if (over_deep) .unreadable else .cut,
+                .inferred = false,
+                .span = .{ .start = open_pos, .end = text.len },
+            });
             break;
         }
 
@@ -111,14 +125,16 @@ test "parseToolCalls: truncated control-tag call salvages name with empty args" 
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+    try testing.expectEqual(ReadStatus.cut, calls[0].read);
     try testing.expect(!calls[0].inferred);
 }
 
-test "parseToolCalls: unclosed over-deep control-tag call drops instead of salvaging {}" {
+test "parseToolCalls: unclosed over-deep control-tag call is marked unreadable" {
     const allocator = testing.allocator;
     const open130: [130]u8 = @splat('[');
     const text = "<ctrl3>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130;
-    const calls = try parseToolCalls(allocator, text);
-    defer if (calls) |c| freeParsedCalls(c);
-    try testing.expect(calls == null);
+    const calls = (try parseToolCalls(allocator, text)) orelse return error.ExpectedUnreadableCall;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
 }

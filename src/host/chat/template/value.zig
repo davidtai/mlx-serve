@@ -1082,10 +1082,14 @@ pub fn isSpace(cp: u21) bool {
 /// number with a fraction or exponent a float, any other an exact integer.
 pub fn fromJson(arena: Allocator, text: []const u8, origin: Origin) JsonError!Value {
     @setRuntimeSafety(true);
+    // `convert` starts at depth 0 and rejects `depth > max_depth` (so 513 nested
+    // empty containers pass while 513 containers with a leaf or 514 empty containers
+    // return `error.TooDeep`). `checkNestingDepth` counts the root container as 1,
+    // so capping the pre-parse check at `max_depth + 1` matches `convert` exactly.
     const parsed = json_text.parseFromSliceLeakyMaxDepth(std.json.Value, arena, text, .{
         .duplicate_field_behavior = .use_last,
         .parse_numbers = false,
-    }, max_depth) catch |e| return switch (e) {
+    }, max_depth + 1) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.NestingTooDeep => error.TooDeep,
         else => error.InvalidJson,
@@ -1309,13 +1313,43 @@ test "Str.originOf binary searches runs and originOfFrom scans monotonically in 
     try testing.expectEqual(@as(?Origin, .assistant), s.originOf((n_runs - 1) * 4, n_runs * 4));
 }
 
-test "fromJson enforces max_depth" {
+test "fromJson enforces max_depth (512/513/514 boundary)" {
     @setRuntimeSafety(true);
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var deep: std.ArrayList(u8) = .empty;
-    defer deep.deinit(testing.allocator);
-    try deep.appendNTimes(testing.allocator, '[', max_depth + 1);
-    try deep.appendNTimes(testing.allocator, ']', max_depth + 1);
-    try testing.expectError(error.TooDeep, fromJson(arena.allocator(), deep.items, .assistant));
+
+    // 512 nested containers wrapping a leaf: accepted (`convert` leaf depth == 512).
+    {
+        var ok512: std.ArrayList(u8) = .empty;
+        defer ok512.deinit(testing.allocator);
+        try ok512.appendNTimes(testing.allocator, '[', max_depth);
+        try ok512.append(testing.allocator, '1');
+        try ok512.appendNTimes(testing.allocator, ']', max_depth);
+        _ = try fromJson(arena.allocator(), ok512.items, .assistant);
+    }
+    // 513 nested empty containers: accepted (`convert` empty innermost at depth 512).
+    {
+        var ok513_empty: std.ArrayList(u8) = .empty;
+        defer ok513_empty.deinit(testing.allocator);
+        try ok513_empty.appendNTimes(testing.allocator, '[', max_depth + 1);
+        try ok513_empty.appendNTimes(testing.allocator, ']', max_depth + 1);
+        _ = try fromJson(arena.allocator(), ok513_empty.items, .assistant);
+    }
+    // 513 nested containers wrapping a leaf: rejected (`convert` leaf depth == 513 > 512).
+    {
+        var deep513_leaf: std.ArrayList(u8) = .empty;
+        defer deep513_leaf.deinit(testing.allocator);
+        try deep513_leaf.appendNTimes(testing.allocator, '[', max_depth + 1);
+        try deep513_leaf.append(testing.allocator, '1');
+        try deep513_leaf.appendNTimes(testing.allocator, ']', max_depth + 1);
+        try testing.expectError(error.TooDeep, fromJson(arena.allocator(), deep513_leaf.items, .assistant));
+    }
+    // 514 nested empty containers: rejected before `std.json` parse.
+    {
+        var deep514: std.ArrayList(u8) = .empty;
+        defer deep514.deinit(testing.allocator);
+        try deep514.appendNTimes(testing.allocator, '[', max_depth + 2);
+        try deep514.appendNTimes(testing.allocator, ']', max_depth + 2);
+        try testing.expectError(error.TooDeep, fromJson(arena.allocator(), deep514.items, .assistant));
+    }
 }

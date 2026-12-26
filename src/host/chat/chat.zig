@@ -92,6 +92,8 @@ pub const streamableReasoning = @import("reasoning/stream_gate.zig").streamableR
 pub const parseToolCalls = @import("tools/parse.zig").parseToolCalls;
 pub const parseToolCallsFromContent = @import("tools/parse.zig").parseToolCallsFromContent;
 pub const ParsedToolCall = @import("tools/parse.zig").ParsedToolCall;
+pub const ReadStatus = @import("tools/parse.zig").ReadStatus;
+pub const CallSpan = @import("tools/parse.zig").CallSpan;
 pub const toolCallConformsToSchema = @import("tools/schema.zig").toolCallConformsToSchema;
 pub const requiredParamIsBuried = @import("tools/schema.zig").requiredParamIsBuried;
 pub const coerceToolArgsToSchema = @import("tools/schema.zig").coerceToolArgsToSchema;
@@ -127,6 +129,7 @@ test {
     _ = @import("serialize.zig");
     _ = @import("template/template.zig");
     _ = @import("template_load.zig");
+    _ = @import("tools/completeness_tests.zig");
     _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");
     _ = @import("tools/gemma4.zig");

@@ -109,7 +109,13 @@ fn inferBareJsonToolCallsInner(allocator: std.mem.Allocator, text: []const u8, t
     errdefer allocator.free(calls);
     const name_owned = try allocator.dupe(u8, name);
     errdefer allocator.free(name_owned);
-    calls[0] = .{ .name = name_owned, .arguments = try allocator.dupe(u8, obj_slice) };
+    const obj_off = @intFromPtr(obj_slice.ptr) - @intFromPtr(text.ptr);
+    calls[0] = .{
+        .name = name_owned,
+        .arguments = try allocator.dupe(u8, obj_slice),
+        .read = .whole,
+        .span = .{ .start = obj_off, .end = obj_off + obj_slice.len },
+    };
     log.info("  [tool-parse] inferred bare-args call to '{s}' via unique schema match\n", .{name});
     return calls;
 }
@@ -251,6 +257,13 @@ pub fn truncatedJsonCallName(content: []const u8) ?[]const u8 {
     const t = std.mem.trimStart(u8, content, " \t\n\r");
     if (!std.mem.startsWith(u8, t, "{")) return null;
     if (!json_text.checkNestingDepth(t, json_text.MAX_JSON_NESTING_DEPTH)) return null;
+    return truncatedJsonCallNameUnchecked(t);
+}
+
+/// Depth-unchecked variant used when callers tag over-deep bodies `.unreadable` instead of dropping.
+pub fn truncatedJsonCallNameUnchecked(content: []const u8) ?[]const u8 {
+    const t = std.mem.trimStart(u8, content, " \t\n\r");
+    if (!std.mem.startsWith(u8, t, "{")) return null;
     var depth: usize = 0;
     var i: usize = 0;
     var last_str: ?[]const u8 = null; // most recent complete string at depth 1

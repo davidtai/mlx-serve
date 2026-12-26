@@ -597,6 +597,8 @@ test "filterInferredBySchema drops undeclared inferred calls, keeps declared and
         calls[0] = .{
             .name = try allocator.dupe(u8, "George Washington"),
             .arguments = try allocator.dupe(u8, "{\"num\":1}"),
+            .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
             .inferred = true,
         };
         try testing.expect((try filterInferredBySchema(allocator, calls, tools)) == null);
@@ -607,6 +609,8 @@ test "filterInferredBySchema drops undeclared inferred calls, keeps declared and
         calls[0] = .{
             .name = try allocator.dupe(u8, "write"),
             .arguments = try allocator.dupe(u8, "{\"path\":\"a\"}"),
+            .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
             .inferred = true,
         };
         const kept = (try filterInferredBySchema(allocator, calls, tools)).?;
@@ -626,11 +630,15 @@ test "filterInferredBySchema drops undeclared inferred calls, keeps declared and
         calls[0] = .{
             .name = try allocator.dupe(u8, "searchWeb"),
             .arguments = try allocator.dupe(u8, "{\"q\":\"zig\"}"),
+            .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
             .inferred = false,
         };
         calls[1] = .{
             .name = try allocator.dupe(u8, "John Adams"),
             .arguments = try allocator.dupe(u8, "{\"num\":2}"),
+            .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
             .inferred = true,
         };
         const kept = (try filterInferredBySchema(allocator, calls, tools)).?;
@@ -674,6 +682,8 @@ test "issue #94: a container param carried as literal TEXT coerces to a real arr
     var calls = [_]ParsedToolCall{.{
         .name = try allocator.dupe(u8, "stats"),
         .arguments = try allocator.dupe(u8, "{\"nums\":\"[1, 2, 3]\",\"opts\":\"{\\\"grid\\\": true}\",\"label\":\"[not an array]\"}"),
+        .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
     }};
     defer {
         allocator.free(calls[0].name);
@@ -1165,6 +1175,8 @@ test "hoistMisplacedRequiredParams: pi's buried `path` is lifted out of the edit
     var calls = [_]ParsedToolCall{.{
         .name = try allocator.dupe(u8, "edit"),
         .arguments = try allocator.dupe(u8, pi_buried_path_args_captured),
+        .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
     }};
     defer {
         for (calls) |tc| {
@@ -1240,6 +1252,8 @@ test "hoistMisplacedRequiredParams: a compliant call is byte-identical" {
     var calls = [_]ParsedToolCall{.{
         .name = try allocator.dupe(u8, "edit"),
         .arguments = try allocator.dupe(u8, args),
+        .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
     }};
     defer {
         for (calls) |tc| {
@@ -1266,6 +1280,8 @@ test "hoistMisplacedRequiredParams: never touches a key the item schema DECLARES
     var calls = [_]ParsedToolCall{.{
         .name = try allocator.dupe(u8, "edit"),
         .arguments = try allocator.dupe(u8, args),
+        .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
     }};
     defer {
         for (calls) |tc| {
@@ -1288,6 +1304,8 @@ test "hoistMisplacedRequiredParams: items that DISAGREE on the value stay honest
     var calls = [_]ParsedToolCall{.{
         .name = try allocator.dupe(u8, "edit"),
         .arguments = try allocator.dupe(u8, args),
+        .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
     }};
     defer {
         for (calls) |tc| {
@@ -1309,6 +1327,8 @@ test "hoistMisplacedRequiredParams: a wrong-typed buried value is never hoisted"
     var calls = [_]ParsedToolCall{.{
         .name = try allocator.dupe(u8, "edit"),
         .arguments = try allocator.dupe(u8, args),
+        .read = .whole,
+            .span = .{ .start = 0, .end = 0 },
     }};
     defer {
         for (calls) |tc| {

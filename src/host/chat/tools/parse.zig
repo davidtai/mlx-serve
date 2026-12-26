@@ -12,6 +12,7 @@ const HARMONY_CHANNEL_TAG = @import("../reasoning/harmony.zig").HARMONY_CHANNEL_
 const stripParametersWrapper = @import("json_infer.zig").stripParametersWrapper;
 const parseSelfClosingToolTag = @import("json_infer.zig").parseSelfClosingToolTag;
 const truncatedJsonCallName = @import("json_infer.zig").truncatedJsonCallName;
+const truncatedJsonCallNameUnchecked = @import("json_infer.zig").truncatedJsonCallNameUnchecked;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const parseXmlElementTagToolCall = @import("xml_element.zig").parseXmlElementTagToolCall;
 const parseDsmlToolCalls = @import("dsml.zig").parseDsmlToolCalls;
@@ -27,6 +28,7 @@ const balancedJsonArray = @import("json_repair.zig").balancedJsonArray;
 const appendJsonToolCallArray = @import("json_repair.zig").appendJsonToolCallArray;
 const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
 const tryParseJsonToolCall = @import("json_repair.zig").tryParseJsonToolCall;
+const tryParseJsonToolCallWithMode = @import("json_repair.zig").tryParseJsonToolCallWithMode;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const parseGemma4ToolCall = @import("gemma4.zig").parseGemma4ToolCall;
 const hermesParamSpanEnclosing = @import("hermes.zig").hermesParamSpanEnclosing;
@@ -97,6 +99,10 @@ fn parseNonMistralTagDialects(
     if (calls.items.len == 0 and (text_limit == null or hasOpenerBefore(text, text_limit, &.{ HARMONY_CHANNEL_TAG, "to=functions." }))) {
         try parseHarmonyToolCalls(allocator, text, calls);
     }
+    // The three dialects above scanned `text` directly, so their spans are already
+    // `text`-relative. Every dialect below scans `effective_text` and gets shifted
+    // by `eff_offset` before returning.
+    if (calls.items.len > 0) return;
     // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`).
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{"<｜DSML｜"}))) {
         try parseDsmlToolCalls(allocator, effective_text, calls);
@@ -175,7 +181,9 @@ fn parseNonMistralTagDialects(
             if (!matched) {
                 const origin = after_tool - "<tool".len;
                 if (try parseXmlElementTagToolCall(allocator, effective_text[origin..])) |etc| {
-                    try calls.append(allocator, .{ .name = etc.call.name, .arguments = etc.call.arguments });
+                    var call = etc.call;
+                    call.span = .{ .start = origin, .end = origin + etc.consumed };
+                    try calls.append(allocator, call);
                     search_pos = origin + etc.consumed;
                     continue;
                 }
@@ -192,7 +200,12 @@ fn parseNonMistralTagDialects(
             const name_owned = try allocator.dupe(u8, sc.name);
             errdefer allocator.free(name_owned);
             const args_owned = try allocator.dupe(u8, sc.arguments);
-            try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+            try calls.append(allocator, .{
+                .name = name_owned,
+                .arguments = args_owned,
+                .read = .whole,
+                .span = .{ .start = tag_origin, .end = tag_origin + sc.consumed },
+            });
             search_pos = tag_origin + sc.consumed;
             continue;
         }
@@ -311,50 +324,52 @@ fn parseNonMistralTagDialects(
             if (truncated_json) |json_body| {
                 const json_off = @intFromPtr(json_body.ptr) - @intFromPtr(tail.ptr);
                 const advance_to = content_start + json_off + json_body.len;
-                // Hermes shape (top-level "name" + "arguments"): use as-is.
-                if (tryParseJsonToolCall(allocator, json_body)) |tc| {
+                // Hermes shape (top-level "name" + "arguments"): use as-is (no bracket completion without close tag).
+                if (tryParseJsonToolCallWithMode(allocator, json_body, false)) |tc_in| {
+                    var tc = tc_in;
+                    tc.span = .{ .start = tag_origin, .end = advance_to };
                     try calls.append(allocator, tc);
                     search_pos = advance_to;
                     continue;
                 }
                 // Attribute shape — body is JUST the args, take name from attr.
                 if (attr_name) |an| {
-                    if (!json_text.checkNestingDepth(json_body, json_text.MAX_JSON_NESTING_DEPTH)) {
-                        search_pos = advance_to;
-                        continue;
-                    }
+                    const attr_read: ReadStatus = blk_attr: {
+                        if (json_text.parseFromSlice(std.json.Value, allocator, json_body, .{})) |parsed_attr| {
+                            defer parsed_attr.deinit();
+                            if (parsed_attr.value == .object) break :blk_attr .whole;
+                        } else |_| {}
+                        break :blk_attr .unreadable;
+                    };
                     const name_owned = try allocator.dupe(u8, an);
                     errdefer allocator.free(name_owned);
-                    const args_owned = try allocator.dupe(u8, json_body);
-                    try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                    const args_owned = try allocator.dupe(u8, if (attr_read == .whole) json_body else "{}");
+                    try calls.append(allocator, .{
+                        .name = name_owned,
+                        .arguments = args_owned,
+                        .read = attr_read,
+                        .span = .{ .start = tag_origin, .end = advance_to },
+                    });
                     search_pos = advance_to;
                     continue;
                 }
             }
-            // Truncated Hermes/XML tool call: the model emitted
-            // `<tool_call><function=NAME><parameter=KEY>…` (Hermes function-tag)
-            // or the XML-element `<tool_name>NAME</tool_name>…` shape and ran
-            // out of tokens before ANY closing tag — so there's no balanced
-            // JSON to snap. The OPENING tags still carry the tool NAME; recover
-            // that (parseHermesToolCall breaks out of its parameter loop on a
-            // missing `</parameter>`, yielding name + `{}` args) so the call is
-            // recognized as a truncated writeFile instead of being DROPPED and
-            // leaked into visible content (live JFK-novel capture,
-            // a 19k-char writeFile cut off mid-content was silently lost and
-            // the app fired the wrong "malformed tag" ghost nudge). Recovering
-            // the name is enough for the client to fire the right chunk/append
-            // nudge; we do NOT salvage the partial content (a half-written file
-            // is worse than a re-issued chunked write). The text is truncated
-            // to its end here, so advance past it to terminate the scan.
             if (mp_opt == null or std.mem.indexOf(u8, pre_mistral, "<function=") != null) {
-                if (parseHermesToolCall(allocator, tail)) |tc| {
-                    try calls.append(allocator, tc);
-                    search_pos = effective_text.len;
-                    continue;
+                if (!std.mem.startsWith(u8, std.mem.trimStart(u8, tail, " \t\n\r"), "{")) {
+                    if (parseHermesToolCall(allocator, tail)) |tc_in| {
+                        var tc = tc_in;
+                        tc.span = .{ .start = tag_origin, .end = effective_text.len };
+                        try calls.append(allocator, tc);
+                        search_pos = effective_text.len;
+                        continue;
+                    }
                 }
             }
             if (mp_opt == null or std.mem.indexOf(u8, pre_mistral, "<tool_name>") != null) {
-                if (parseXmlElementToolCall(allocator, tail)) |tc| {
+                if (parseXmlElementToolCall(allocator, tail)) |tc_in| {
+                    var tc = tc_in;
+                    tc.read = .cut;
+                    tc.span = .{ .start = tag_origin, .end = effective_text.len };
                     try calls.append(allocator, tc);
                     search_pos = effective_text.len;
                     continue;
@@ -362,12 +377,18 @@ fn parseNonMistralTagDialects(
             }
             // JSON dialect cut off INSIDE the object (EOS mid-string on a
             // large edit): nothing balances, but a top-level `"name"` key is
-            // still the tool. NAME + `{}`, never a fragment.
-            if (truncatedJsonCallName(pre_mistral)) |name| {
+            // still the tool. Tagged `.cut` (or `.unreadable` if over-deep).
+            if (truncatedJsonCallNameUnchecked(pre_mistral)) |name| {
+                const is_over_deep = !json_text.checkNestingDepth(pre_mistral, json_text.MAX_JSON_NESTING_DEPTH);
                 const name_owned = try allocator.dupe(u8, name);
                 errdefer allocator.free(name_owned);
                 const args_owned = try allocator.dupe(u8, "{}");
-                try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                try calls.append(allocator, .{
+                    .name = name_owned,
+                    .arguments = args_owned,
+                    .read = if (is_over_deep) .unreadable else .cut,
+                    .span = .{ .start = tag_origin, .end = effective_text.len },
+                });
                 search_pos = effective_text.len;
                 continue;
             }
@@ -413,10 +434,13 @@ fn parseNonMistralTagDialects(
         const collapsed_opener = if (repaired_opener == null) try hermesCollapsedOpenerRepair(allocator, content) else null;
         defer if (collapsed_opener) |r| allocator.free(r);
         const body = repaired_opener orelse collapsed_opener orelse content;
-        if (allow_hermes and std.mem.indexOf(u8, body, "<function=") != null) {
+        const body_trimmed = std.mem.trimStart(u8, body, " \t\n\r");
+        const call_end = content_start + close_rel.? + close_len;
+        if (allow_hermes and !std.mem.startsWith(u8, body_trimmed, "{") and std.mem.indexOf(u8, body, "<function=") != null) {
             if (parseHermesToolCall(allocator, body)) |tc| {
                 var call = tc;
                 call.inferred = collapsed_opener != null;
+                call.span = .{ .start = tag_origin, .end = call_end };
                 try calls.append(allocator, call);
                 parsed_ok = true;
             }
@@ -429,26 +453,50 @@ fn parseNonMistralTagDialects(
                         const name_owned = try allocator.dupe(u8, an);
                         errdefer allocator.free(name_owned);
                         const args_owned = try allocator.dupe(u8, balanced);
-                        try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned });
+                        try calls.append(allocator, .{
+                            .name = name_owned,
+                            .arguments = args_owned,
+                            .read = .whole,
+                            .span = .{ .start = tag_origin, .end = call_end },
+                        });
                         parsed_ok = true;
                     }
-                } else |_| {}
+                } else |err| {
+                    if (err == error.NestingTooDeep) {
+                        const name_owned = try allocator.dupe(u8, an);
+                        errdefer allocator.free(name_owned);
+                        const args_owned = try allocator.dupe(u8, "{}");
+                        try calls.append(allocator, .{
+                            .name = name_owned,
+                            .arguments = args_owned,
+                            .read = .unreadable,
+                            .span = .{ .start = tag_origin, .end = call_end },
+                        });
+                        parsed_ok = true;
+                    }
+                }
             }
         }
         if (!parsed_ok and allow_json) {
-            if (tryParseJsonToolCall(allocator, balanced)) |tc| {
+            if (tryParseJsonToolCallWithMode(allocator, balanced, true)) |tc_in| {
+                var tc = tc_in;
+                tc.span = .{ .start = tag_origin, .end = call_end };
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
         }
         if (!parsed_ok and allow_hermes) {
-            if (parseHermesToolCall(allocator, content)) |tc| {
+            if (parseHermesToolCall(allocator, content)) |tc_in| {
+                var tc = tc_in;
+                tc.span = .{ .start = tag_origin, .end = call_end };
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
         }
         if (!parsed_ok and allow_xml_elem) {
-            if (parseXmlElementToolCall(allocator, content)) |tc| {
+            if (parseXmlElementToolCall(allocator, content)) |tc_in| {
+                var tc = tc_in;
+                tc.span = .{ .start = tag_origin, .end = call_end };
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
@@ -472,9 +520,10 @@ fn parseNonMistralTagDialects(
         search_pos = 0;
         while (search_pos < effective_text.len) {
             const tag_start = std.mem.indexOf(u8, effective_text[search_pos..], "<|tool_call>") orelse break;
-            if (calls.items.len == 0 and search_pos + tag_start >= eff_loop_limit) break;
-            const content_start = search_pos + tag_start + "<|tool_call>".len;
-            const tag_end_opt = std.mem.indexOf(u8, effective_text[content_start..], "<tool_call|>");
+            const call_origin = search_pos + tag_start;
+            if (calls.items.len == 0 and call_origin >= eff_loop_limit) break;
+            const content_start = call_origin + "<|tool_call>".len;
+            const tag_end_opt = findGemma4CloseTag(effective_text[content_start..]);
             const content = if (tag_end_opt) |tag_end|
                 std.mem.trim(u8, effective_text[content_start .. content_start + tag_end], " \t\n\r")
             else
@@ -489,7 +538,9 @@ fn parseNonMistralTagDialects(
             // No <tool_call|> close = the generation was CUT mid-call (EOS,
             // max_tokens, or the degenerate-tail-loop guard) — fragment values
             // are dropped inside the parse, only completed args ship.
-            if (parseGemma4ToolCall(allocator, content, tag_end_opt == null)) |tc| {
+            if (parseGemma4ToolCall(allocator, content, tag_end_opt == null)) |tc_in| {
+                var tc = tc_in;
+                tc.span = .{ .start = call_origin, .end = search_pos };
                 try calls.append(allocator, tc);
             } else {
                 log.debug("  [tool-parse] Gemma4 parse FAILED for: {s}\n", .{content[0..@min(content.len, 200)]});
@@ -543,6 +594,14 @@ fn parseNonMistralTagDialects(
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{FUNCTION_CALLS_TAG}) or hasInvokeWithNameBefore(effective_text, eff_limit, BARE_INVOKE.invoke))) {
         try parseInvokeToolCalls(allocator, effective_text, calls, BARE_INVOKE);
     }
+
+    const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
+    if (eff_offset > 0) {
+        for (calls.items) |*tc| {
+            tc.span.start += eff_offset;
+            tc.span.end += eff_offset;
+        }
+    }
 }
 
 /// Parse tool calls from model output text, stripping a leading think block if present.
@@ -583,10 +642,18 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
     //   2. Run Mistral.
     //   3. If still empty (the `[TOOL_CALLS]` was itself prose), run all non-Mistral tag dialects.
     // When no top-level `[TOOL_CALLS]` exists, run all non-Mistral tag dialects directly.
+    const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
     if (findNextTopLevelMistralOpen(effective_text, 0)) |mistral_pos| {
-        const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
         try parseNonMistralTagDialects(allocator, text, effective_text, eff_offset + mistral_pos, mistral_pos, &calls);
-        if (calls.items.len == 0) try parseMistralToolCalls(allocator, effective_text, &calls);
+        if (calls.items.len == 0) {
+            try parseMistralToolCalls(allocator, effective_text, &calls);
+            if (eff_offset > 0) {
+                for (calls.items) |*tc| {
+                    tc.span.start += eff_offset;
+                    tc.span.end += eff_offset;
+                }
+            }
+        }
         if (calls.items.len == 0) try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls);
     } else {
         try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls);
@@ -613,19 +680,73 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
                 array_probe = std.mem.trim(u8, array_probe[nl + 1 ..], " \t\n\r");
             }
         }
+        var skip_object_fallback = false;
         if (array_probe.len > 0 and array_probe[0] == '[') {
             if (balancedJsonArray(array_probe)) |arr_body| {
-                try appendJsonToolCallArray(allocator, arr_body, &calls);
+                const arr_off = eff_offset + (@intFromPtr(arr_body.ptr) - @intFromPtr(effective_text.ptr));
+                const before_len = calls.items.len;
+                const arr_res = try appendJsonToolCallArray(allocator, arr_body, &calls);
+                switch (arr_res) {
+                    .appended => {
+                        for (calls.items[before_len..]) |*tc| {
+                            tc.span = .{ .start = arr_off, .end = arr_off + arr_body.len };
+                        }
+                    },
+                    .unreadable => {
+                        skip_object_fallback = true;
+                        if (truncatedJsonCallNameUnchecked(arr_body)) |name| {
+                            const name_owned = try allocator.dupe(u8, name);
+                            errdefer allocator.free(name_owned);
+                            const args_owned = try allocator.dupe(u8, "{}");
+                            try calls.append(allocator, .{
+                                .name = name_owned,
+                                .arguments = args_owned,
+                                .read = .unreadable,
+                                .span = .{ .start = arr_off, .end = arr_off + arr_body.len },
+                            });
+                        }
+                    },
+                    .rejected_array => {
+                        // Valid JSON array that failed all-or-nothing validation: never
+                        // fall through to execute only its first `{...}` item.
+                        skip_object_fallback = true;
+                    },
+                    .not_json_array => {},
+                }
+            } else {
+                // Unclosed `[` immediately followed by `{` is a truncated or over-deep
+                // JSON array of objects — never fall back to execute only its first item.
+                const after_open = std.mem.trimStart(u8, array_probe[1..], " \t\r\n");
+                if (after_open.len > 0 and after_open[0] == '{') {
+                    skip_object_fallback = true;
+                    const arr_off = eff_offset + (@intFromPtr(array_probe.ptr) - @intFromPtr(effective_text.ptr));
+                    if (truncatedJsonCallNameUnchecked(array_probe)) |name| {
+                        const over_deep = !json_text.checkNestingDepth(array_probe, json_text.MAX_JSON_NESTING_DEPTH);
+                        const name_owned = try allocator.dupe(u8, name);
+                        errdefer allocator.free(name_owned);
+                        const args_owned = try allocator.dupe(u8, "{}");
+                        try calls.append(allocator, .{
+                            .name = name_owned,
+                            .arguments = args_owned,
+                            .read = if (over_deep) .unreadable else .cut,
+                            .span = .{ .start = arr_off, .end = arr_off + array_probe.len },
+                        });
+                    }
+                }
             }
         }
-        if (calls.items.len == 0) {
+        if (calls.items.len == 0 and !skip_object_fallback) {
             if (std.mem.indexOf(u8, trimmed, "{")) |brace_pos| {
                 const json_start = trimmed[brace_pos..];
+                const obj_off = eff_offset + (@intFromPtr(json_start.ptr) - @intFromPtr(effective_text.ptr));
                 // Snap the first balanced object so trailing garbage can't poison
                 // the parse — models without a trained tool format (Gemma 3) emit
                 // the call inside a ```json fence, leaving "\n```" after the `}`.
-                const json_body = balancedJsonObject(json_start) orelse json_start;
-                if (tryParseJsonToolCall(allocator, json_body)) |tc| {
+                const balanced_opt = balancedJsonObject(json_start);
+                const json_body = balanced_opt orelse json_start;
+                if (tryParseJsonToolCallWithMode(allocator, json_body, balanced_opt != null)) |tc_in| {
+                    var tc = tc_in;
+                    tc.span = .{ .start = obj_off, .end = obj_off + json_body.len };
                     try calls.append(allocator, tc);
                 }
             }
@@ -650,13 +771,12 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
     // still fails, fall back to `{}` — a client can retry a named call with empty
     // args, but invalid JSON it cannot parse at all. This makes the "args are
     // always valid JSON" invariant structural, not per-converter.
-    var idx: usize = 0;
-    while (idx < calls.items.len) {
-        const tc = &calls.items[idx];
+    for (calls.items) |*tc| {
         if (!json_text.checkNestingDepth(tc.arguments, json_text.MAX_JSON_NESTING_DEPTH)) {
-            const removed = calls.orderedRemove(idx);
-            allocator.free(removed.name);
-            allocator.free(removed.arguments);
+            const empty = try allocator.dupe(u8, "{}");
+            allocator.free(tc.arguments);
+            tc.arguments = empty;
+            tc.read = .unreadable;
             continue;
         }
         if (!jsonIsValidObject(allocator, tc.arguments)) {
@@ -664,7 +784,8 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
                 if (jsonIsValidObject(allocator, repaired)) {
                     allocator.free(tc.arguments);
                     tc.arguments = repaired;
-                    idx += 1;
+                    // State can only get worse: whole -> repaired; open/cut/unreadable never raised.
+                    if (tc.read == .whole) tc.read = .repaired;
                     continue;
                 }
                 allocator.free(repaired);
@@ -673,12 +794,64 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
             const empty = try allocator.dupe(u8, "{}");
             allocator.free(tc.arguments);
             tc.arguments = empty;
+            if (tc.read != .cut) tc.read = .unreadable;
         }
-        idx += 1;
     }
     if (calls.items.len == 0) return null;
 
     return try calls.toOwnedSlice(allocator);
+}
+
+/// Find `<tool_call|>` in a Gemma 4 call body outside `<|"|>...<|"|>` and `"..."` strings.
+fn findGemma4CloseTag(slice: []const u8) ?usize {
+    const close_tag = "<tool_call|>";
+    const str_delim = "<|\"|>";
+    var i: usize = 0;
+    var in_gemma_str = false;
+    var in_json_str = false;
+    var esc = false;
+    while (i < slice.len) {
+        if (in_gemma_str) {
+            if (std.mem.startsWith(u8, slice[i..], str_delim)) {
+                in_gemma_str = false;
+                i += str_delim.len;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if (in_json_str) {
+            const c = slice[i];
+            if (esc) {
+                esc = false;
+            } else if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_json_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if (std.mem.startsWith(u8, slice[i..], close_tag)) return i;
+        if (std.mem.startsWith(u8, slice[i..], str_delim)) {
+            in_gemma_str = true;
+            i += str_delim.len;
+            continue;
+        }
+        if (slice[i] == '"') {
+            in_json_str = true;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    // If a `<|"|>` string was left unterminated right before `}<tool_call|>` (Gemma 4 dropped
+    // closing quote quirk), still recognize the `}<tool_call|>` terminator; otherwise stay null
+    // so genuine mid-string truncation stays cut.
+    if (in_gemma_str) {
+        if (std.mem.lastIndexOf(u8, slice, "}<tool_call|>")) |p| return p + 1;
+    }
+    return null;
 }
 
 /// True when `s` strict-parses as a JSON object. Cheap arbiter for the
@@ -689,9 +862,27 @@ fn jsonIsValidObject(allocator: std.mem.Allocator, s: []const u8) bool {
     return parsed.value == .object;
 }
 
+pub const ReadStatus = enum {
+    whole,
+    repaired,
+    open,
+    cut,
+    unreadable,
+};
+
+pub const CallSpan = struct {
+    start: usize,
+    end: usize,
+};
+
 pub const ParsedToolCall = struct {
     name: []const u8,
     arguments: []const u8, // JSON string
+    /// Read status reported by the dialect parser; required (no default)
+    /// so every dialect constructor must state what it read.
+    read: ReadStatus,
+    /// Byte span `[start, end)` of this call in the text passed to `parseToolCallsFromContent`.
+    span: CallSpan,
     /// True when the call was HEURISTICALLY inferred from bare JSON in the
     /// output (no tag syntax — the model never said "this is a tool call").
     /// The request chokepoint validates inferred names against the declared
@@ -1557,61 +1748,29 @@ test "parseToolCallsFromContent: literal </think> or <channel|> after a tool cal
     }
 }
 
-test "parseToolCalls: unclosed or over-deep JSON calls drop instead of salvaging {}" {
+test "parseToolCalls: unclosed or over-deep JSON calls are marked unreadable" {
     const allocator = testing.allocator;
     const open130: [130]u8 = @splat('[');
     const close130: [130]u8 = @splat(']');
 
-    // Unclosed `<tool_call>` with over-deep unclosed JSON body -> dropped, not `{}`.
-    {
-        const text = "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130;
-        const calls = try parseToolCalls(allocator, text);
-        defer if (calls) |c| {
-            for (c) |tc| {
+    const cases = [_][]const u8{
+        "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130,
+        "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130 ++ close130 ++ "}}",
+        "<tool_call name=\"edit_file\">{\"edits\":" ++ open130 ++ close130 ++ "}",
+        "<|tool_call>call:edit_file{\"edits\":" ++ open130 ++ close130 ++ "}<tool_call|>",
+    };
+    for (cases) |text| {
+        const calls = (try parseToolCalls(allocator, text)) orelse return error.ExpectedUnreadableCall;
+        defer {
+            for (calls) |tc| {
                 allocator.free(tc.name);
                 allocator.free(tc.arguments);
             }
-            allocator.free(c);
-        };
-        try testing.expect(calls == null);
-    }
-    // Unclosed `<tool_call>` with balanced over-deep JSON body -> dropped, not `{}`.
-    {
-        const text = "<tool_call>{\"name\":\"edit_file\",\"arguments\":{\"edits\":" ++ open130 ++ close130 ++ "}}";
-        const calls = try parseToolCalls(allocator, text);
-        defer if (calls) |c| {
-            for (c) |tc| {
-                allocator.free(tc.name);
-                allocator.free(tc.arguments);
-            }
-            allocator.free(c);
-        };
-        try testing.expect(calls == null);
-    }
-    // Unclosed `<tool_call name="edit_file">` with over-deep JSON body -> dropped, not `{}`.
-    {
-        const text = "<tool_call name=\"edit_file\">{\"edits\":" ++ open130 ++ close130 ++ "}";
-        const calls = try parseToolCalls(allocator, text);
-        defer if (calls) |c| {
-            for (c) |tc| {
-                allocator.free(tc.name);
-                allocator.free(tc.arguments);
-            }
-            allocator.free(c);
-        };
-        try testing.expect(calls == null);
-    }
-    // Gemma 4 call with over-deep JSON body -> dropped, not `{}`.
-    {
-        const text = "<|tool_call>call:edit_file{\"edits\":" ++ open130 ++ close130 ++ "}<tool_call|>";
-        const calls = try parseToolCalls(allocator, text);
-        defer if (calls) |c| {
-            for (c) |tc| {
-                allocator.free(tc.name);
-                allocator.free(tc.arguments);
-            }
-            allocator.free(c);
-        };
-        try testing.expect(calls == null);
+            allocator.free(calls);
+        }
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqual(ReadStatus.unreadable, calls[0].read);
+        try testing.expectEqual(@as(usize, 0), calls[0].span.start);
+        try testing.expectEqual(text.len, calls[0].span.end);
     }
 }

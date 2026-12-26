@@ -121,6 +121,40 @@ pub fn checkNestingDepth(bytes: []const u8, max_depth: usize) bool {
     return true;
 }
 
+/// True when `raw` (trimmed) begins with `{` or `[` and exceeds `max_depth`
+/// JSON container levels while remaining syntactically plausible JSON outside
+/// strings (so unquoted plain text like `[0m[0m...` is not misclassified).
+pub fn isOverDeepJsonContainer(raw: []const u8, max_depth: usize) bool {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or (trimmed[0] != '{' and trimmed[0] != '[')) return false;
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (trimmed) |b| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (b == '\\') {
+                escaped = true;
+            } else if (b == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (b) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > max_depth) return true;
+            },
+            '}', ']' => depth -|= 1,
+            ' ', '\t', '\r', '\n', ':', ',', '-', '+', '.', '0'...'9', 't', 'r', 'u', 'e', 'f', 'a', 'l', 's', 'n', 'E' => {},
+            else => return false,
+        }
+    }
+    return false;
+}
+
 /// Depth-bounded wrapper around `std.json.parseFromSlice` capped at
 /// `MAX_JSON_NESTING_DEPTH`.
 pub fn parseFromSlice(

@@ -1090,8 +1090,8 @@ test "Anthropic eager input rejects missing, renamed or repaired calls without c
     }.run;
     for ([_]?chat_mod.ParsedToolCall{
         null,
-        .{ .name = "Read", .arguments = "{\"content\":\"abcd\"}" },
-        .{ .name = "Write", .arguments = "{}" },
+        .{ .name = "Read", .arguments = "{\"content\":\"abcd\"}", .read = .whole, .span = .{ .start = 0, .end = 0 } },
+        .{ .name = "Write", .arguments = "{}", .read = .whole, .span = .{ .start = 0, .end = 0 } },
     }) |call| {
         const wire = try capture(a, drive, .{ a, call });
         defer a.free(wire);

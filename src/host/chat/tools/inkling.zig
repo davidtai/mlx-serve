@@ -9,7 +9,9 @@ const INKLING_END_TAG = @import("../reasoning/inkling.zig").INKLING_END_TAG;
 const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TAG;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const ReadStatus = @import("parse.zig").ReadStatus;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
+const truncatedJsonCallNameUnchecked = @import("json_infer.zig").truncatedJsonCallNameUnchecked;
 const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
 
 /// A tool-name character per the identifier alphabet every template family's
@@ -67,35 +69,49 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
 
         var name: []const u8 = prefix_name;
         var args_json: ?[]const u8 = null; // allocated when set
+        var read: ReadStatus = .whole;
         if (json_text.parseFromSlice(std.json.Value, allocator, body, .{})) |parsed| {
             defer parsed.deinit();
             const extracted = (try extractInklingFields(allocator, parsed.value, prefix_name)) orelse continue;
             name = extracted.name;
             args_json = extracted.args_json;
+            read = if (extracted.args_json != null) .whole else .unreadable;
         } else |err| {
-            if (err == error.NestingTooDeep) continue;
-            // Only a balanced body is loose-repaired; a truncated one still ships NAME + `{}` (never fragments).
-            var recovered = false;
-            if (balanced and isCleanBodyEnd(text[pos..])) {
-                if (parseLooseJsonObject(allocator, body, "recovered mangled Inkling tool-call JSON")) |reparsed| {
-                    defer reparsed.deinit();
-                    if (try extractInklingFields(allocator, reparsed.value, prefix_name)) |extracted| {
-                        if (extracted.args_json != null) {
-                            name = extracted.name;
-                            args_json = extracted.args_json;
-                            recovered = true;
-                        } else {
-                            allocator.free(extracted.name);
+            if (err == error.NestingTooDeep) {
+                const candidate_name = if (prefix_name.len > 0) prefix_name else (truncatedJsonCallNameUnchecked(body) orelse "");
+                if (candidate_name.len == 0) continue;
+                name = try allocator.dupe(u8, candidate_name);
+                read = .unreadable;
+            } else {
+                // Only a balanced body is loose-repaired; a truncated one still ships NAME + `{}` tagged `.cut`.
+                var recovered = false;
+                if (balanced and isCleanBodyEnd(text[pos..])) {
+                    if (parseLooseJsonObject(allocator, body, "recovered mangled Inkling tool-call JSON")) |reparsed| {
+                        defer reparsed.deinit();
+                        if (try extractInklingFields(allocator, reparsed.value, prefix_name)) |extracted| {
+                            if (extracted.args_json != null) {
+                                name = extracted.name;
+                                args_json = extracted.args_json;
+                                read = .repaired;
+                                recovered = true;
+                            } else {
+                                allocator.free(extracted.name);
+                            }
                         }
                     }
                 }
-            }
-            if (!recovered) {
-                args_json = try salvageArgs(allocator, body);
-                if (args_json == null and balanced) {
-                    log.info("  [tool-parse] unrepairable Inkling args for '{s}' -> empty object\n", .{name});
+                if (!recovered) {
+                    args_json = try salvageArgs(allocator, body);
+                    if (args_json != null) {
+                        read = if (balanced) .repaired else .cut;
+                    } else {
+                        read = if (balanced) .unreadable else .cut;
+                        if (balanced) {
+                            log.info("  [tool-parse] unrepairable Inkling args for '{s}' -> empty object\n", .{name});
+                        }
+                    }
+                    name = try allocator.dupe(u8, name);
                 }
-                name = try allocator.dupe(u8, name);
             }
         }
         errdefer allocator.free(name);
@@ -105,7 +121,13 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
             continue;
         }
         const arguments = args_json orelse try allocator.dupe(u8, "{}");
-        try calls.append(allocator, .{ .name = name, .arguments = arguments, .inferred = false });
+        try calls.append(allocator, .{
+            .name = name,
+            .arguments = arguments,
+            .read = read,
+            .inferred = false,
+            .span = .{ .start = inv - prefix_name.len, .end = pos },
+        });
     }
 }
 
@@ -144,7 +166,7 @@ fn extractInklingFields(allocator: std.mem.Allocator, val: std.json.Value, prefi
                 // by construction (the tag-converter invariant).
                 args_json = std.json.Stringify.valueAlloc(allocator, av, .{}) catch null;
             } else if (av == .string and !json_text.checkNestingDepth(av.string, json_text.MAX_JSON_NESTING_DEPTH)) {
-                return null;
+                args_json = null;
             }
         }
     }
@@ -235,6 +257,7 @@ test "parseToolCalls: Inkling invoke_tool_json family" {
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("write_file", calls[0].name);
         try testing.expectEqualStrings("{}", calls[0].arguments);
+        try testing.expectEqual(ReadStatus.cut, calls[0].read);
     }
 }
 
