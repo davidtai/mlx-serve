@@ -57,10 +57,11 @@ pub fn parseXmlElementTagToolCall(
     const close_tag = std.fmt.bufPrint(&close_buf, "</tool_{s}>", .{tool_name}) catch return null;
     const body_start = name_end + 1;
     const is_json = std.mem.startsWith(u8, std.mem.trimStart(u8, slice[body_start..], " \t\r\n"), "{");
-    const close = call_end.find(slice, body_start, &.{.{ .lit = close_tag }}, if (is_json) .json else .{ .text = .{
-        .bound = &.{.{ .lit = "<tool_" }},
-        .call_end = &.{.{ .lit = "</tool", .rest = .word }},
-    } }) orelse return null;
+    const ends = [_]call_end.Tag{.{ .lit = close_tag }};
+    const close = (if (is_json)
+        call_end.find(slice, body_start, &ends, .json)
+    else
+        try call_end.findElementsEnd(allocator, slice, body_start, &ends)) orelse return null;
     const body = slice[body_start..close.at];
     var read: ReadStatus = .whole;
     var too_deep = false;
@@ -95,18 +96,6 @@ pub fn parseXmlElementTagToolCall(
     };
 }
 
-/// The end of a `<key>` element: the next element or the end of the body follows it.
-fn elementEnd(body: []const u8, val_start: usize, key: []const u8) ?call_end.Hit {
-    var buf: [64]u8 = undefined;
-    const close = std.fmt.bufPrint(&buf, "</{s}>", .{key}) catch return null;
-    var open_buf: [64]u8 = undefined;
-    const open = std.fmt.bufPrint(&open_buf, "<{s}>", .{key}) catch return null;
-    return call_end.find(body, val_start, &.{.{ .lit = close }}, .{ .text = .{
-        .bound = &.{.{ .lit = open }},
-        .next = &.{.{ .lit = "<", .rest = .word }},
-    } });
-}
-
 /// Parse a body consisting ENTIRELY of `<key>value</key>` child elements into
 /// a JSON args string. Values are kept verbatim, so nested markup (DSV4's
 /// `<edits><oldText>…</oldText>…</edits>`) survives as the arg's string
@@ -120,25 +109,18 @@ fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, decla
     var args_map: std.json.ObjectMap = .empty;
     var count: usize = 0;
     var i: usize = 0;
-    while (i < body.len) {
-        while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-        if (i >= body.len) break;
-        if (body[i] != '<') return null;
-        const key_start = i + 1;
-        var j = key_start;
-        while (j < body.len and (std.ascii.isAlphanumeric(body[j]) or body[j] == '_')) j += 1;
-        if (j == key_start or j >= body.len or body[j] != '>') return null;
-        const key = body[key_start..j];
-        const val_start = j + 1;
-        const close = elementEnd(body, val_start, key) orelse return null;
-        const val = body[val_start..close.at];
+    var elements = call_end.Elements.init(arena, body) catch return null;
+    while (!elements.atEnd(i)) {
+        const element = elements.next(i) orelse return null;
+        const key = element.key;
+        const val = element.value;
+        i = element.end;
         if (json_text.isOverDeepJsonContainer(val, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep.* = true;
         }
         const typed = arg_type.fromText(arena, val, declared, tool, key, .text) catch return null;
         args_map.put(arena, key, typed) catch return null;
         count += 1;
-        i = close.end;
     }
     if (count == 0) return null;
     if (too_deep.*) return allocator.dupe(u8, "{}") catch null;
@@ -182,19 +164,12 @@ pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8, d
     var too_deep = false;
 
     var i: usize = 0;
-    while (i < body.len) {
-        while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-        if (i >= body.len) break;
-        if (body[i] != '<') return null;
-        const key_start = i + 1;
-        var j = key_start;
-        while (j < body.len and (std.ascii.isAlphanumeric(body[j]) or body[j] == '_')) j += 1;
-        if (j == key_start or j >= body.len or body[j] != '>') return null;
-        const key = body[key_start..j];
-        const val_start = j + 1;
-        const close = elementEnd(body, val_start, key) orelse return null;
-        const value = body[val_start..close.at];
-        i = close.end;
+    var elements = call_end.Elements.init(arena, body) catch return null;
+    while (!elements.atEnd(i)) {
+        const element = elements.next(i) orelse return null;
+        const key = element.key;
+        const value = element.value;
+        i = element.end;
 
         if (std.mem.eql(u8, key, "tool_name") or std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "tool")) {
             if (name != null) return null;

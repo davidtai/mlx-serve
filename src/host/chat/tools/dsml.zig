@@ -137,10 +137,18 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             const pstring = dsmlAttr(attrs, "string");
             const vstart = ptag_end + 1;
             const is_string: ?bool = if (pstring) |sf| !std.mem.eql(u8, sf, "false") else null;
-            const vclose = call_end.find(text, vstart, &DSML_PARAM_CLOSE, if (is_string == false) .json else .{ .text = DSML_VALUE }) orelse {
-                // unterminated value = server-cut fragment; drop it, end scan
+            const value_end: ?call_end.Hit = if (is_string == false) blk: {
+                const hit = call_end.find(text, vstart, &DSML_PARAM_CLOSE, .json);
+                const call = call_end.find(text, vstart, DSML_VALUE.call_end, .json) orelse break :blk hit;
+                break :blk if (hit != null and hit.?.at < call.at) hit else null;
+            } else call_end.find(text, vstart, &DSML_PARAM_CLOSE, .{ .text = DSML_VALUE });
+            const vclose = value_end orelse {
+                // Unterminated value: drop it. The next call starts behind the end of this one, if it has one.
                 param_truncated = true;
-                p = text.len;
+                if (call_end.unclosedCallEnd(text, vstart, DSML_VALUE)) |call| {
+                    closed_invoke = true;
+                    p = call.end;
+                } else p = text.len;
                 break;
             };
             q = vclose.end;

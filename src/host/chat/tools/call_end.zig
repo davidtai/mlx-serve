@@ -184,7 +184,7 @@ fn textEnd(text: []const u8, value_start: usize, ends: []const Tag, t: Text) ?Hi
     }
     if (fits orelse other) |hit| return hit;
     // No marker before the next opener: that opener is a part of the value, unless this call ends before it.
-    if (endsBefore(text, from, bound, t)) return null;
+    if (callEndIn(text, from, bound, t) != null) return null;
     i = bound;
     while (firstIn(text, i, text.len, ends)) |hit| : (i = hit.end) {
         if (nextFits(text, hit.end, t)) return hit;
@@ -205,10 +205,75 @@ fn callEnds(text: []const u8, at: usize, t: Text) bool {
     return after == text.len or matchAt(text, after, t.after_call) != null;
 }
 
-fn endsBefore(text: []const u8, from: usize, to: usize, t: Text) bool {
+fn callEndIn(text: []const u8, from: usize, to: usize, t: Text) ?Hit {
     var i = from;
-    while (firstIn(text, i, to, t.call_end)) |hit| : (i = hit.end) if (callEnds(text, hit.at, t)) return true;
-    return false;
+    while (firstIn(text, i, to, t.call_end)) |hit| : (i = hit.end) if (callEnds(text, hit.at, t)) return hit;
+    return null;
+}
+
+/// The end of the call whose value at `from` is not closed. The next call starts behind it.
+pub fn unclosedCallEnd(text: []const u8, from: usize, t: Text) ?Hit {
+    return callEndIn(text, from, text.len, t);
+}
+
+/// A body of `<key>value</key>` elements and nothing else. A value may hold any markup, so a close tag is the right
+/// one if the rest of the body still reads as elements. The first such tag counts.
+pub const Elements = struct {
+    body: []const u8,
+    /// Positions from which the rest is known not to read as elements.
+    dead: std.DynamicBitSetUnmanaged,
+
+    /// No tool has this many arguments.
+    const MAX_ELEMENTS = 128;
+
+    pub const Element = struct { key: []const u8, value: []const u8, end: usize };
+
+    pub fn init(allocator: std.mem.Allocator, body: []const u8) std.mem.Allocator.Error!Elements {
+        return .{ .body = body, .dead = try .initEmpty(allocator, body.len) };
+    }
+
+    pub fn deinit(self: *Elements, allocator: std.mem.Allocator) void {
+        self.dead.deinit(allocator);
+    }
+
+    /// Only spaces are left behind `from`.
+    pub fn atEnd(self: *const Elements, from: usize) bool {
+        return skipSpace(self.body, from) == self.body.len;
+    }
+
+    /// The element at `from`. Null if the rest of the body does not read as elements.
+    pub fn next(self: *Elements, from: usize) ?Element {
+        return self.elementAt(from, 0);
+    }
+
+    fn elementAt(self: *Elements, from: usize, depth: usize) ?Element {
+        const at = skipSpace(self.body, from);
+        if (at == self.body.len or self.body[at] != '<' or depth == MAX_ELEMENTS or self.dead.isSet(at)) return null;
+        var i = at + 1;
+        while (i < self.body.len and isWord(self.body[i])) i += 1;
+        const key = self.body[at + 1 .. i];
+        var buf: [64]u8 = undefined;
+        if (key.len > 0 and i < self.body.len and self.body[i] == '>') if (std.fmt.bufPrint(&buf, "</{s}>", .{key})) |close| {
+            var j = i + 1;
+            while (firstIn(self.body, j, self.body.len, &.{.{ .lit = close }})) |hit| : (j = hit.end) {
+                if (self.atEnd(hit.end) or self.elementAt(hit.end, depth + 1) != null)
+                    return .{ .key = key, .value = self.body[i + 1 .. hit.at], .end = hit.end };
+            }
+        } else |_| {};
+        self.dead.set(at);
+        return null;
+    }
+};
+
+/// The first of `ends` with only elements between `from` and it.
+pub fn findElementsEnd(allocator: std.mem.Allocator, text: []const u8, from: usize, ends: []const Tag) std.mem.Allocator.Error!?Hit {
+    var i = from;
+    while (firstIn(text, i, text.len, ends)) |hit| : (i = hit.end) {
+        var elements = try Elements.init(allocator, text[from..hit.at]);
+        defer elements.deinit(allocator);
+        if (elements.next(0) != null) return hit;
+    }
+    return null;
 }
 
 fn callEnd(text: []const u8, from: usize, ends: []const Tag, c: Call) ?Hit {
@@ -237,6 +302,18 @@ test "call_end: in JSON a marker inside a string does not count, unless the quot
     try expectBody("{\"a\":\"x}", "{\"a\":\"x}</t>{\"b\":2}</t>", &ends, .json);
     try expectBody("{\"a\":\"say \"hi\" ", "{\"a\":\"say \"hi\" </t> now\"}</t>", &ends, .json);
     try expectBody(null, "{\"a\":\"x\"}", &ends, .json);
+}
+
+test "call_end: many equal elements that never end are read in bounded time" {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    for (0..100) |_| try body.appendSlice(testing.allocator, "<a>x</a>");
+    for (0..2000) |_| try body.appendSlice(testing.allocator, "<b>");
+    for (0..2000) |_| try body.appendSlice(testing.allocator, "</b>");
+    try body.appendSlice(testing.allocator, "junk");
+    var elements = try Elements.init(testing.allocator, body.items);
+    defer elements.deinit(testing.allocator);
+    try testing.expectEqual(@as(?Elements.Element, null), elements.next(0));
 }
 
 test "call_end: in raw text the part behind a marker decides" {

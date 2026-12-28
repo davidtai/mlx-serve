@@ -74,6 +74,23 @@ test "tool arguments: one text and one declared type give one value in every tag
     try testing.expectEqual(@as(u32, 0), failed);
 }
 
+test "tool arguments: a quoted null stays text and a JSON null stays null, also where the schema allows both" {
+    const cases = [_][2][]const u8{
+        .{ "<tool_call>{\"name\":\"f\",\"arguments\":{\"sn\":\"null\"}}</tool_call>", "{\"sn\":\"null\"}" },
+        .{ "<tool_call>{\"name\":\"f\",\"arguments\":{\"sn\":null}}</tool_call>", "{\"sn\":null}" },
+        .{ "<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":null}}</tool_call>", "{\"s\":null}" },
+        .{ "<|tool_call>call:f{sn:<|\"|>null<|\"|>}<tool_call|>", "{\"sn\":\"null\"}" },
+        .{ "<｜DSML｜invoke name=\"f\"><｜DSML｜parameter name=\"sn\" string=\"true\">null</｜DSML｜parameter></｜DSML｜invoke>", "{\"sn\":\"null\"}" },
+        .{ "<｜DSML｜invoke name=\"f\"><｜DSML｜parameter name=\"sn\" string=\"false\">null</｜DSML｜parameter></｜DSML｜invoke>", "{\"sn\":null}" },
+    };
+    for (cases) |c| {
+        const calls = (try parse.parseToolCallsFor(testing.allocator, c[0], true, TOOLS)) orelse return error.NoCall;
+        defer freeCalls(calls);
+        try schema.coerceToolArgsToSchema(testing.allocator, calls, TOOLS);
+        try testing.expectEqualStrings(c[1], calls[0].arguments);
+    }
+}
+
 test "tool arguments: a number keeps its digits without a declared type" {
     const cases = [_][2][]const u8{
         .{ "<tool_call>{\"name\":\"f\",\"arguments\":{\"v\":0.30,\"l\":[1.10]}}</tool_call>", "{\"v\":0.30,\"l\":[1.10]}" },

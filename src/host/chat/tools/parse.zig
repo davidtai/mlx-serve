@@ -269,6 +269,8 @@ fn parseNonMistralTagDialects(
             var exact_buf: [40]u8 = undefined;
             if (open_name.len + 3 <= exact_buf.len) {
                 const exact = std.fmt.bufPrint(&exact_buf, "</{s}>", .{open_name}) catch unreachable;
+                // A value of an element may spell the wrapper's close.
+                if (try call_end.findElementsEnd(allocator, effective_text, content_start, &.{.{ .lit = exact }})) |hit| break :blk hit;
                 if (call_end.find(effective_text, content_start, &.{.{ .lit = exact }}, HERMES_CALL)) |hit| break :blk hit;
             }
             break :blk call_end.find(effective_text, content_start, &any_close, HERMES_CALL);
