@@ -13,6 +13,7 @@ const ReadStatus = @import("parse.zig").ReadStatus;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const truncatedJsonCallNameUnchecked = @import("json_infer.zig").truncatedJsonCallNameUnchecked;
 const parseLooseJsonObject = @import("json_repair.zig").parseLooseJsonObject;
+const call_end = @import("call_end.zig");
 
 /// A tool-name character per the identifier alphabet every template family's
 /// names draw from. The Inkling NAME is glued directly to the invoke marker,
@@ -54,15 +55,15 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
                 pos = (body_start + (text.len - body_start - after.len)) + obj.len;
             } else {
                 // Unpaired quotes (a dropped `,"`) or truncation: the payload runs to its end tag or the next call.
-                const end_tag = std.mem.indexOfPos(u8, text, body_start, INKLING_END_TAG) orelse text.len;
-                const next_call = std.mem.indexOfPos(u8, text, body_start, INKLING_INVOKE_TAG) orelse text.len;
-                pos = @min(end_tag, next_call);
+                const ends = [_]call_end.Tag{ .{ .lit = INKLING_END_TAG }, .{ .lit = INKLING_INVOKE_TAG } };
+                pos = if (call_end.find(text, body_start, &ends, .json)) |hit| hit.at else text.len;
                 body = std.mem.trim(u8, text[body_start..pos], "\n ");
             }
         } else {
             // No object after the marker at all: keep the old end-tag-bounded
             // read so a non-JSON payload still gets a parse attempt.
-            const body_end = std.mem.indexOfPos(u8, text, body_start, INKLING_END_TAG) orelse text.len;
+            const end = call_end.find(text, body_start, &.{.{ .lit = INKLING_END_TAG }}, .first);
+            const body_end = if (end) |hit| hit.at else text.len;
             body = std.mem.trim(u8, text[body_start..body_end], "\n ");
             pos = body_end;
         }

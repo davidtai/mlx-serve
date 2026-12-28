@@ -11,30 +11,21 @@ const isPlausibleParamName = json_text.isPlausibleParamName;
 const isJsonLiteral = json_text.isJsonLiteral;
 const appendJsonString = json_text.appendJsonString;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+const call_end = @import("call_end.zig");
 
-/// End of a `<parameter=…>` value: the LAST `</parameter>` before the next opener (a value may
-/// spell its own close tag); an unclosed parameter falls back to the first close.
-fn hermesValueEnd(body: []const u8, val_start: usize) ?usize {
-    const bound = std.mem.indexOfPos(u8, body, val_start, "<parameter=") orelse body.len;
-    var best: ?usize = null;
-    var i = val_start;
-    while (std.mem.indexOfPos(u8, body, i, "</parameter>")) |at| {
-        if (at >= bound) break;
-        best = at;
-        i = at + 1;
-    }
-    return best orelse std.mem.indexOfPos(u8, body, val_start, "</parameter>");
-}
-
-/// If `at` falls inside a `<parameter=…>` value, the position just past that value's close; else null.
-pub fn hermesParamSpanEnclosing(body: []const u8, at: usize) ?usize {
-    const open = std.mem.lastIndexOf(u8, body[0..at], "<parameter=") orelse return null;
-    const gt = std.mem.indexOfScalarPos(u8, body, open, '>') orelse return null;
-    if (gt >= at) return null;
-    const end = hermesValueEnd(body, gt + 1) orelse return null;
-    if (end <= at) return null;
-    return end + "</parameter>".len;
-}
+const PARAM_END = [_]call_end.Tag{.{ .lit = "</parameter>" }};
+const PARAM_VALUE: call_end.Text = .{
+    .bound = &.{.{ .lit = "<parameter=" }},
+    .call_end = &.{ .{ .lit = "</function>" }, .{ .lit = "</tool", .rest = .word } },
+    .after_call = &.{ .{ .lit = "</tool", .rest = .word }, .{ .lit = "<tool" }, .{ .lit = "<function=" } },
+    .last = true,
+};
+/// A `<function=…>` call or the wrapper around it: a `<parameter=…>` value may spell their close tags.
+pub const HERMES_CALL: call_end.Kind = .{ .call = .{
+    .arg = &.{.{ .lit = "<parameter=", .rest = .name }},
+    .value_end = &PARAM_END,
+    .value = PARAM_VALUE,
+} };
 
 /// A `<tool_call>` body whose `<function=` opener lost its `<` to a sampled special token
 /// (`<|im_start|>function=read_file>`, live on Qwen3.8-27B under MTP): one mangled delimiter,
@@ -106,19 +97,9 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
     args_map.append(allocator, '{') catch return null;
 
     const fn_body_start = fn_info.body_start;
-    var has_close_tag = false;
-    const fn_end = blk: {
-        var from = fn_body_start;
-        while (std.mem.indexOfPos(u8, block, from, "</function>")) |found| {
-            if (hermesParamSpanEnclosing(block, found)) |past| {
-                from = past;
-                continue;
-            }
-            has_close_tag = true;
-            break :blk found - fn_body_start;
-        }
-        break :blk block.len - fn_body_start;
-    };
+    const close = call_end.find(block, fn_body_start, &.{.{ .lit = "</function>" }}, HERMES_CALL);
+    const has_close_tag = close != null;
+    const fn_end = (if (close) |c| c.at else block.len) - fn_body_start;
     const fn_body = block[fn_body_start .. fn_body_start + fn_end];
 
     // Track emitted parameter names so a repeated `<parameter=NAME>` can't
@@ -153,10 +134,10 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
         }
 
         const p_val_start = p_name_start + p_name_end + 1;
-        const p_val_end = (hermesValueEnd(fn_body, p_val_start) orelse {
+        const p_val_end = (call_end.find(fn_body, p_val_start, &PARAM_END, .{ .text = PARAM_VALUE }) orelse {
             param_truncated = true;
             break;
-        }) - p_val_start;
+        }).at - p_val_start;
         const p_val = stripHermesValueFraming(fn_body[p_val_start .. p_val_start + p_val_end]);
         if (json_text.isOverDeepJsonContainer(p_val, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep = true;

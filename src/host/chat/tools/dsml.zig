@@ -8,6 +8,7 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const appendJsonString = json_text.appendJsonString;
+const call_end = @import("call_end.zig");
 
 /// Inkling tool calls: `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`
 /// per call (one message each; parallel calls are consecutive messages). The
@@ -22,7 +23,14 @@ const DsmlTag = struct { open: []const u8, name: []const u8 };
 const DSML_INVOKE_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "invoke" };
 const DSML_INVOKE_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "invoke>" };
 const DSML_PARAM_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "parameter" };
-const DSML_PARAM_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "parameter>" };
+const DSML_PARAM_CLOSE = [_]call_end.Tag{ .{ .lit = "</｜DSML｜parameter>" }, .{ .lit = "</｜DSML｜ parameter>" } };
+const DSML_VALUE: call_end.Text = .{
+    .bound = &.{ .{ .lit = "<｜DSML｜parameter" }, .{ .lit = "<｜DSML｜ parameter" } },
+    // A dropped invoke close: the next call or the wrapper's end follows.
+    .next = &.{ .{ .lit = "<｜DSML｜" }, .{ .lit = "</｜DSML｜tool_calls>" }, .{ .lit = "</｜DSML｜ calls>" } },
+    .call_end = &.{ .{ .lit = "</｜DSML｜invoke>" }, .{ .lit = "</｜DSML｜ invoke>" } },
+    .after_call = &.{ .{ .lit = "<｜DSML｜" }, .{ .lit = "</｜DSML｜" } },
+};
 
 const DsmlHit = struct { at: usize, end: usize };
 
@@ -126,7 +134,8 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             const pkey = dsmlAttr(attrs, "name");
             const pstring = dsmlAttr(attrs, "string");
             const vstart = ptag_end + 1;
-            const vclose = dsmlFind(text, vstart, DSML_PARAM_CLOSE) orelse {
+            const is_json = if (pstring) |sf| std.mem.eql(u8, sf, "false") else false;
+            const vclose = call_end.find(text, vstart, &DSML_PARAM_CLOSE, if (is_json) .json else .{ .text = DSML_VALUE }) orelse {
                 // unterminated value = server-cut fragment; drop it, end scan
                 param_truncated = true;
                 p = text.len;

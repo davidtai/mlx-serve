@@ -14,6 +14,7 @@ const tryParseJsonToolCall = @import("json_repair.zig").tryParseJsonToolCall;
 const tryParseJsonToolCallWithMode = @import("json_repair.zig").tryParseJsonToolCallWithMode;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+const call_end = @import("call_end.zig");
 const json_text = @import("../../../sdk/util/json_text.zig");
 
 /// Parse `<ctrl3>{"name":"...","arguments":{...}}<ctrl4>` tool calls from `text`.
@@ -46,15 +47,15 @@ pub fn parseCtrlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
 
         // Unbalanced or non-canonical JSON: bound at `<ctrl4>` if present,
         // else attempt truncation salvage (`name` + `{}`).
-        if (std.mem.indexOfPos(u8, text, body_start, CTRL_TOOL_CLOSE)) |close_pos| {
-            const raw = std.mem.trim(u8, text[body_start..close_pos], " \t\n\r");
+        if (call_end.find(text, body_start, &.{.{ .lit = CTRL_TOOL_CLOSE }}, .json)) |close| {
+            const raw = std.mem.trim(u8, text[body_start..close.at], " \t\n\r");
             const candidate = unwrapDoubleBraces(balancedJsonObject(raw) orelse raw);
             if (tryParseJsonToolCallWithMode(allocator, candidate, true)) |tc_in| {
                 var tc = tc_in;
-                tc.span = .{ .start = open_pos, .end = close_pos + CTRL_TOOL_CLOSE.len };
+                tc.span = .{ .start = open_pos, .end = close.end };
                 try calls.append(allocator, tc);
             }
-            pos = close_pos + CTRL_TOOL_CLOSE.len;
+            pos = close.end;
             continue;
         }
 

@@ -129,6 +129,8 @@ test {
     _ = @import("serialize.zig");
     _ = @import("template/template.zig");
     _ = @import("template_load.zig");
+    _ = @import("tools/call_end.zig");
+    _ = @import("tools/call_end_tests.zig");
     _ = @import("tools/completeness_tests.zig");
     _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");

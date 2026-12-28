@@ -9,7 +9,23 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const isBareToolName = @import("xml_element.zig").isBareToolName;
-const earliestIndexOfAny = @import("parse.zig").earliestIndexOfAny;
+const call_end = @import("call_end.zig");
+
+const NAME_END = [_]call_end.Tag{
+    .{ .lit = "<tool_sep" },
+    .{ .lit = "<arg_key" },
+    .{ .lit = "<arg_value" },
+    .{ .lit = "</tool_call" },
+    .{ .lit = "</arg_key" },
+    .{ .lit = "</arg_value" },
+};
+const CALL_CLOSE = [_]call_end.Tag{.{ .lit = "</tool_call" }};
+const VALUE_CLOSE = [_]call_end.Tag{.{ .lit = "</arg_value", .rest = .suffix }};
+const ARG_VALUE: call_end.Text = .{
+    .bound = &.{.{ .lit = "<arg_key" }},
+    .call_end = &.{ .{ .lit = "</tool_call", .rest = .suffix }, .{ .lit = "</tool_calls", .rest = .suffix } },
+    .after_call = &.{ .{ .lit = "<tool_call" }, .{ .lit = "</tool_calls" } },
+};
 
 pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
     var pos: usize = 0;
@@ -57,7 +73,9 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
             //     call's close (the unambiguous GLM signal a JSON/function body
             //     never has), so the Hermes path is untouched.
             const body = after_base + 1;
-            const this_close = std.mem.indexOfPos(u8, text, body, "</tool_call") orelse text.len;
+            // JSON text may spell `<arg_key`; a NAME never starts with a brace.
+            if (std.mem.startsWith(u8, std.mem.trimStart(u8, text[body..], " \t\r\n"), "{")) break :blk false;
+            const this_close = if (call_end.find(text, body, &CALL_CLOSE, .first)) |hit| hit.at else text.len;
             const ak_at = std.mem.indexOfPos(u8, text, body, "<arg_key") orelse text.len;
             // A parameterless GLM call has no <arg_key>: its whole body is
             // the bare NAME, a shape neither the JSON nor `<function=` arms read.
@@ -75,12 +93,10 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
         // live, Hy3-REAP62 via pi) instead closes the name with
         // </arg_value>/<arg_key>/</tool_call>, so accept any of them. No marker
         // at all → the cut happened inside the name; nothing to recover.
-        const name_end = earliestIndexOfAny(text, name_start, &.{
-            "<tool_sep", "<arg_key", "<arg_value", "</tool_call", "</arg_key", "</arg_value",
-        }) orelse {
+        const name_end = (call_end.find(text, name_start, &NAME_END, .first) orelse {
             pos = name_start;
             continue;
-        };
+        }).at;
         const name = std.mem.trim(u8, text[name_start..name_end], " \t\n\r");
         if (name.len == 0) {
             pos = name_start;
@@ -105,53 +121,52 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
         // command / "ls -la"). The well-formed path is unchanged: its <tool_sep>
         // is consumed above, <arg_key> is found immediately, and </arg_key> is the
         // earliest close.
-        const close_pos_opt = std.mem.indexOfPos(u8, text, i, "</tool_call");
-        const call_end = close_pos_opt orelse text.len;
+        const close = call_end.find(text, i, &CALL_CLOSE, .{ .call = .{
+            .arg = &.{.{ .lit = "<arg_value", .rest = .suffix }},
+            .value_end = &VALUE_CLOSE,
+            .value = ARG_VALUE,
+        } });
+        const args_end = if (close) |hit| hit.at else text.len;
         var arg_truncated = false;
         var too_deep = false;
         while (true) {
             const ak_at = std.mem.indexOfPos(u8, text, i, "<arg_key") orelse break;
-            if (ak_at >= call_end) break;
+            if (ak_at >= args_end) break;
             const ak_len = suffixedTagLenAt(text[ak_at..], "<arg_key") orelse {
                 i = ak_at + "<arg_key".len;
                 continue;
             };
             const key_start = ak_at + ak_len;
-            const ak_close = earliestIndexOfAny(text, key_start, &.{ "</arg_key", "</arg_value" }) orelse {
+            const key_close = call_end.find(text, key_start, &.{
+                .{ .lit = "</arg_key", .rest = .suffix },
+                .{ .lit = "</arg_value", .rest = .suffix },
+            }, .first) orelse {
                 arg_truncated = true;
                 break;
             };
-            const ak_close_len = suffixedTagLenAt(text[ak_close..], "</arg_key") orelse
-                suffixedTagLenAt(text[ak_close..], "</arg_value") orelse {
-                arg_truncated = true;
-                break;
-            };
+            const ak_close = key_close.at;
             // A doubled opener (`<arg_key><arg_key>K`, Flint) keeps the key after the last one.
             var key_from = key_start;
             if (std.mem.lastIndexOf(u8, text[key_start..ak_close], "<arg_key")) |rel| {
                 if (suffixedTagLenAt(text[key_start + rel ..], "<arg_key")) |l| key_from = key_start + rel + l;
             }
             const key = std.mem.trim(u8, text[key_from..ak_close], " \t\n\r");
-            i = ak_close + ak_close_len;
+            i = key_close.end;
             while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
             const av_len = suffixedTagLenAt(text[i..], "<arg_value") orelse {
                 arg_truncated = true;
                 break;
             };
             const val_start = i + av_len;
-            const av_close = std.mem.indexOfPos(u8, text, val_start, "</arg_value") orelse {
+            const av_close = call_end.find(text, val_start, &VALUE_CLOSE, .{ .text = ARG_VALUE }) orelse {
                 arg_truncated = true;
                 break;
             };
-            const av_close_len = suffixedTagLenAt(text[av_close..], "</arg_value") orelse {
-                arg_truncated = true;
-                break;
-            };
-            const value = text[val_start..av_close];
+            const value = text[val_start..av_close.at];
             if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
                 too_deep = true;
             }
-            i = av_close + av_close_len;
+            i = av_close.end;
             if (key.len > 0 and args_map.getEntry(key) == null) {
                 try args_map.put(allocator, key, .{ .string = value });
             }
@@ -165,7 +180,7 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
         const name_owned = try allocator.dupe(u8, name);
         errdefer allocator.free(name_owned);
 
-        const final_close_opt = std.mem.indexOfPos(u8, text, i, "</tool_call");
+        const final_close_opt: ?usize = if (call_end.find(text, i, &CALL_CLOSE, .first)) |hit| hit.at else null;
         const next_pos = if (final_close_opt) |cl| blk_cl: {
             const cl_len = suffixedTagLenAt(text[cl..], "</tool_call") orelse 0;
             break :blk_cl if (cl_len > 0) cl + cl_len else text.len;

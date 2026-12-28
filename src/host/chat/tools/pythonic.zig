@@ -8,6 +8,7 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+const call_end = @import("call_end.zig");
 
 // ── Pythonic tool calls (LFM2.5 / `lfm2`) ──────────────────────────────
 //
@@ -179,36 +180,14 @@ const PythonicParts = struct {
     }
 };
 
-/// Find `<|tool_call_end|>` in `text` starting at `start` outside single/double-quoted strings.
-fn findPythonicCallEnd(text: []const u8, start: usize) ?usize {
-    var i = start;
-    var quote: u8 = 0;
-    while (i < text.len) {
-        const c = text[i];
-        if (quote != 0) {
-            if (c == '\\') {
-                i += 2;
-                continue;
-            }
-            if (c == quote) quote = 0;
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, text[i..], PYTHONIC_CALL_END)) return i;
-        if (c == '\'' or c == '"') {
-            quote = c;
-        }
-        i += 1;
-    }
-    return null;
-}
-
 pub fn parsePythonicToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, PYTHONIC_CALL_START)) |p| {
         const body_start = p + PYTHONIC_CALL_START.len;
-        const close = findPythonicCallEnd(text, body_start);
-        pos = if (close) |c| c + PYTHONIC_CALL_END.len else text.len;
+        const quotes = [_]call_end.Quote{ .{ .lit = "'" }, .{ .lit = "\"" } };
+        const hit = call_end.find(text, body_start, &.{.{ .lit = PYTHONIC_CALL_END }}, .{ .quoted = &quotes });
+        const close: ?usize = if (hit) |h| h.at else null;
+        pos = if (hit) |h| h.end else text.len;
 
         // A dropped end marker (truncation, or the weak-model delimiter-drop
         // class) must not cost the call — the body simply runs to the end.

@@ -19,6 +19,7 @@ const dsmlAttr = @import("dsml.zig").dsmlAttr;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const isJsonLiteral = json_text.isJsonLiteral;
+const call_end = @import("call_end.zig");
 
 // ── ATEM tool calls (Muse-Glimmer / `muse_glimmer`) ────────────────────
 //
@@ -44,11 +45,21 @@ const InvokeDialect = struct {
     inferred: bool,
     /// Every value that parses as JSON keeps its type; when false (Claude spells strings raw), only true/false/null/numbers do.
     json_values: bool,
+    /// What may follow a closed invoke.
+    after: []const call_end.Tag,
+
+    fn value(comptime d: InvokeDialect) call_end.Text {
+        return .{
+            .bound = &.{.{ .lit = d.param, .rest = .attrs }},
+            .call_end = &.{.{ .lit = d.invoke_close }},
+            .after_call = d.after,
+        };
+    }
 };
-pub const ATEM_INVOKE: InvokeDialect = .{ .invoke = "<atem:invoke", .param = "<atem:parameter", .param_close = "</atem:parameter>", .invoke_close = "</atem:invoke>", .inferred = false, .json_values = true };
+pub const ATEM_INVOKE: InvokeDialect = .{ .invoke = "<atem:invoke", .param = "<atem:parameter", .param_close = "</atem:parameter>", .invoke_close = "</atem:invoke>", .inferred = false, .json_values = true, .after = &.{ .{ .lit = "<atem:" }, .{ .lit = "</atem:" }, .{ .lit = "<|" } } };
 /// Anthropic's spelling of the same grammar (`<function_calls><invoke name="X"><parameter name="k">`),
 /// which models trained on Claude transcripts emit in place of their own (qwen4_exp, #928).
-pub const BARE_INVOKE: InvokeDialect = .{ .invoke = "<invoke", .param = "<parameter", .param_close = "</parameter>", .invoke_close = "</invoke>", .inferred = true, .json_values = false };
+pub const BARE_INVOKE: InvokeDialect = .{ .invoke = "<invoke", .param = "<parameter", .param_close = "</parameter>", .invoke_close = "</invoke>", .inferred = true, .json_values = false, .after = &.{ .{ .lit = "<invoke", .rest = .attrs }, .{ .lit = "</function_calls>" } } };
 pub const FUNCTION_CALLS_TAG = "<function_calls>";
 
 /// gpt_oss / harmony tool calls. Structurally unlike every other family here:
@@ -67,11 +78,10 @@ pub fn parseHarmonyToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
     if (std.mem.indexOf(u8, text, HARMONY_CHANNEL_TAG) == null) return;
     var seg_start: usize = 0;
     while (true) {
-        const next = std.mem.indexOfPos(u8, text, seg_start + 1, HARMONY_START_TAG);
-        const seg_end = next orelse text.len;
+        var next = std.mem.indexOfPos(u8, text, seg_start + 1, HARMONY_START_TAG);
         defer seg_start = next orelse text.len;
 
-        const seg = text[seg_start..seg_end];
+        const seg = text[seg_start .. next orelse text.len];
         // Only a RESOLVED header can name a call — an unterminated one is
         // still arriving and its recipient may yet change.
         const msg_rel = std.mem.indexOf(u8, seg, HARMONY_MSG_TAG) orelse {
@@ -93,10 +103,12 @@ pub fn parseHarmonyToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
             continue;
         }
 
-        var body = seg[msg_rel + HARMONY_MSG_TAG.len ..];
-        for ([_][]const u8{ HARMONY_CALL_TAG, HARMONY_END_TAG, HARMONY_RETURN_TAG }) |tag| {
-            if (std.mem.indexOf(u8, body, tag)) |e| body = body[0..e];
-        }
+        const body_start = seg_start + msg_rel + HARMONY_MSG_TAG.len;
+        const ends = [_]call_end.Tag{ .{ .lit = HARMONY_CALL_TAG }, .{ .lit = HARMONY_END_TAG }, .{ .lit = HARMONY_RETURN_TAG }, .{ .lit = HARMONY_START_TAG } };
+        const body_end = if (call_end.find(text, body_start, &ends, .json)) |hit| hit.at else text.len;
+        next = std.mem.indexOfPos(u8, text, body_end, HARMONY_START_TAG);
+        const seg_end = next orelse text.len;
+        const body = text[body_start..body_end];
         const body_trimmed = std.mem.trim(u8, body, " \n\t\r");
         const balanced_opt = balancedJsonObject(body_trimmed);
         var read: ReadStatus = .cut;
@@ -165,7 +177,13 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
         var read: ReadStatus = .cut;
         if (std.mem.indexOfScalar(u8, seg, '>')) |te| {
             const body_all = seg[te + 1 ..];
-            const close_rel = std.mem.indexOf(u8, body_all, d.invoke_close);
+            const value = comptime d.value();
+            const close = call_end.find(body_all, 0, value.call_end, .{ .call = .{
+                .arg = value.bound,
+                .value_end = &.{.{ .lit = d.param_close }},
+                .value = value,
+            } });
+            const close_rel: ?usize = if (close) |hit| hit.at else null;
             const body_end = close_rel orelse body_all.len;
             // An inferred opener with no parameter and no close is prose, as `bareInvokeMarkupCut` reads it.
             if (d.inferred and close_rel == null and std.mem.indexOf(u8, body_all, d.param) == null) {
@@ -244,11 +262,11 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
         // The value runs to the CONFIRMED closing tag — rich values with
         // newlines/quotes/`<` survive; no close by end of text = fragment,
         // dropped.
-        const vend_rel = std.mem.indexOf(u8, body[vstart..], d.param_close) orelse {
+        const vend = call_end.find(body, vstart, &.{.{ .lit = d.param_close }}, .{ .text = comptime d.value() }) orelse {
             truncated = true;
             break;
         };
-        const raw = body[vstart .. vstart + vend_rel];
+        const raw = body[vstart..vend.at];
         if (json_text.isOverDeepJsonContainer(raw, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep = true;
         }
@@ -265,7 +283,7 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
         }
         try map.put(aa, pname, v);
         found = true;
-        pos = vstart + vend_rel + d.param_close.len;
+        pos = vend.end;
     }
     const trailing_clean = !truncated and std.mem.trim(u8, body[pos..], " \t\r\n").len == 0;
     if (!found) return .{
