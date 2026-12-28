@@ -7,6 +7,7 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 /// DSV4-Flash XML-element tool form: the body of a `<tool_calls>`-style
 /// wrapper carries the tool name and each argument as plain child elements —
@@ -36,6 +37,7 @@ const xml_tag_reserved_names = [_][]const u8{
 pub fn parseXmlElementTagToolCall(
     allocator: std.mem.Allocator,
     slice: []const u8,
+    declared: arg_type.Declared,
 ) !?struct { call: ParsedToolCall, consumed: usize } {
     std.debug.assert(std.mem.startsWith(u8, slice, "<tool"));
     const name_start = "<tool_".len;
@@ -62,7 +64,7 @@ pub fn parseXmlElementTagToolCall(
     const body = slice[body_start..close.at];
     var read: ReadStatus = .whole;
     var too_deep = false;
-    const args = parseXmlElementArgsJson(allocator, body, &too_deep) orelse blk: {
+    const args = parseXmlElementArgsJson(allocator, body, declared, tool_name, &too_deep) orelse blk: {
         // JSON-args body variant of the same form, also captured live:
         // `<tool_write>\n{"path": …, "content": …}\n</tool_write>`. The whole
         // object IS the args. The trimmed body must START with `{` so prose
@@ -111,9 +113,11 @@ fn elementEnd(body: []const u8, val_start: usize, key: []const u8) ?call_end.Hit
 /// value. Returns null unless every non-whitespace byte belongs to an element
 /// and at least one element is present — a plain-text body must never
 /// produce arguments.
-fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, too_deep: *bool) ?[]u8 {
+fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, declared: arg_type.Declared, tool: []const u8, too_deep: *bool) ?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var args_map: std.json.ObjectMap = .empty;
-    defer args_map.deinit(allocator);
     var count: usize = 0;
     var i: usize = 0;
     while (i < body.len) {
@@ -131,7 +135,8 @@ fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, too_d
         if (json_text.isOverDeepJsonContainer(val, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep.* = true;
         }
-        args_map.put(allocator, key, .{ .string = val }) catch return null;
+        const typed = arg_type.fromText(arena, val, declared, tool, key, .text) catch return null;
+        args_map.put(arena, key, typed) catch return null;
         count += 1;
         i = close.end;
     }
@@ -168,10 +173,12 @@ pub fn isBareToolName(body: []const u8) bool {
     return has_letter;
 }
 
-pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?ParsedToolCall {
+pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8, declared: arg_type.Declared) ?ParsedToolCall {
     var name: ?[]const u8 = null;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var args_map: std.json.ObjectMap = .empty;
-    defer args_map.deinit(allocator);
     var too_deep = false;
 
     var i: usize = 0;
@@ -198,11 +205,16 @@ pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?
             if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
                 too_deep = true;
             }
-            args_map.put(allocator, key, .{ .string = value }) catch return null;
+            args_map.put(arena, key, .{ .string = value }) catch return null;
         }
     }
 
     const n = name orelse return null;
+    // The name can stand behind the arguments, so their types come last.
+    var it = args_map.iterator();
+    while (it.next()) |e| {
+        e.value_ptr.* = arg_type.fromText(arena, e.value_ptr.string, declared, n, e.key_ptr.*, .text) catch return null;
+    }
     const args_str = if (too_deep)
         (allocator.dupe(u8, "{}") catch return null)
     else

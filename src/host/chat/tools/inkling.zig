@@ -71,7 +71,7 @@ pub fn parseInklingToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
         var name: []const u8 = prefix_name;
         var args_json: ?[]const u8 = null; // allocated when set
         var read: ReadStatus = .whole;
-        if (json_text.parseFromSlice(std.json.Value, allocator, body, .{})) |parsed| {
+        if (json_text.parseFromSlice(std.json.Value, allocator, body, .{ .parse_numbers = false })) |parsed| {
             defer parsed.deinit();
             const extracted = (try extractInklingFields(allocator, parsed.value, prefix_name)) orelse continue;
             name = extracted.name;
@@ -189,7 +189,7 @@ fn salvageArgs(allocator: std.mem.Allocator, body: []const u8) !?[]const u8 {
         const value = std.mem.trimStart(u8, rest[1..], " \t\r\n");
         if (!std.mem.startsWith(u8, value, "{")) continue;
         const obj = balancedJsonObject(value) orelse return null;
-        if (json_text.parseFromSlice(std.json.Value, allocator, obj, .{})) |parsed| {
+        if (json_text.parseFromSlice(std.json.Value, allocator, obj, .{ .parse_numbers = false })) |parsed| {
             defer parsed.deinit();
             if (parsed.value == .object) {
                 return try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});

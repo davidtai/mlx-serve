@@ -10,6 +10,7 @@ const json_text = @import("../../../sdk/util/json_text.zig");
 const stripHermesValueFraming = @import("hermes.zig").stripHermesValueFraming;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 const PARAM_CLOSE = [_]call_end.Tag{.{ .lit = "</param>" }};
 const FUNCTION_CLOSE = [_]call_end.Tag{.{ .lit = "</function>" }};
@@ -46,7 +47,7 @@ const PARAM_VALUE: call_end.Text = .{
 /// COMPLETE `<param>…</param>` pairs before the cut still recover (mirrors
 /// `parseHy3ToolCalls`'s `call_end` fallback); a partial trailing value is
 /// never salvaged.
-pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), declared: arg_type.Declared) !void {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, "<function")) |p| {
         const after = p + "<function".len;
@@ -82,8 +83,10 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
         const body_end = close_pos orelse text.len;
         const body = text[body_start..body_end];
 
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var args_map: std.json.ObjectMap = .empty;
-        defer args_map.deinit(allocator);
 
         var pscan: usize = 0;
         var param_truncated = false;
@@ -114,7 +117,7 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
             }
 
             if (p_name.len > 0 and args_map.getEntry(p_name) == null) {
-                try args_map.put(allocator, p_name, .{ .string = value });
+                try args_map.put(arena, p_name, try arg_type.fromText(arena, value, declared, fn_name, p_name, .text));
             }
             pscan = p_close.end;
         }

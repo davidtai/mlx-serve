@@ -626,7 +626,9 @@ const EagerInput = struct {
         // Close the tags so the one parser reads the arguments so far; the `x` keeps a final newline in the value.
         const probe = try std.mem.concat(a, u8, &.{ fn_tag, "x</parameter></function>" });
         defer a.free(probe);
-        const call = @import("../chat/tools/hermes.zig").parseHermesToolCall(a, probe) orelse return;
+        // With the types of the final parse: a value sent with another type cannot be taken back.
+        const typed_by: []const std.json.Value = if (http_server.g_tool_autocorrect) tools else &.{};
+        const call = @import("../chat/tools/hermes.zig").parseHermesToolCall(a, probe, .{ .tools = typed_by }) orelse return;
         defer a.free(call.name);
         defer a.free(call.arguments);
         if (!std.mem.endsWith(u8, call.arguments, "x\"}")) return;
@@ -1073,6 +1075,29 @@ test "Anthropic eager input streams a long string before the closing parameter" 
     try testing.expectEqual(2, std.mem.count(u8, wire, "input_json_delta"));
     try testing.expect(std.mem.indexOf(u8, wire, "</par") == null);
     try testing.expect(std.mem.indexOf(u8, wire, "event: content_block_stop") == null);
+}
+
+test "Anthropic eager input sends the arguments before the long one with their declared types" {
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+    const drive = struct {
+        fn run(conn: *Conn, al: std.mem.Allocator) !void {
+            const tool = try std.json.parseFromSlice(std.json.Value, al,
+                \\{"name":"Edit","eager_input_streaming":true,"input_schema":{"properties":{"replace_all":{"type":"boolean"},"old":{"type":"string"},"content":{"type":"string"}}}}
+            , .{});
+            defer tool.deinit();
+            const pad: [320]u8 = @splat('a');
+            const start = "<tool_call>\n<function=Edit>\n<parameter=replace_all>False</parameter>\n<parameter=old>null</parameter>\n<parameter=content>\n" ++ pad;
+            var early: EagerInput = .{};
+            defer early.deinit(al);
+            try early.feed(al, conn, 0, &.{tool.value}, start);
+            const args = "{\"replace_all\":false,\"old\":\"null\",\"content\":\"" ++ pad ++ "\"}";
+            try testing.expect(try early.finish(al, conn, 0, .{ .name = "Edit", .arguments = args, .read = .whole, .span = .{ .start = 0, .end = 0 } }));
+        }
+    }.run;
+    const wire = try capture(a, drive, .{a});
+    defer a.free(wire);
+    try testing.expect(std.mem.indexOf(u8, wire, "event: error") == null);
 }
 
 test "Anthropic eager input rejects missing, renamed or repaired calls without completing a block" {

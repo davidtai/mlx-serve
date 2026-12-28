@@ -33,6 +33,8 @@ const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const parseGemma4ToolCall = @import("gemma4.zig").parseGemma4ToolCall;
 const HERMES_CALL = @import("hermes.zig").HERMES_CALL;
 const call_end = @import("call_end.zig");
+const Declared = @import("arg_type.zig").Declared;
+const toolList = @import("schema.zig").toolList;
 const hermesCollapsedOpenerRepair = @import("hermes.zig").hermesCollapsedOpenerRepair;
 const hermesSpecialOpenerRepair = @import("hermes.zig").hermesSpecialOpenerRepair;
 const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
@@ -90,6 +92,7 @@ fn parseNonMistralTagDialects(
     /// Closed `<tool…>` blocks that no form could read, in `effective_text`. Not in `calls`: most forms run
     /// only while that is empty.
     unread: *std.ArrayList(CallSpan),
+    declared: Declared,
 ) !void {
     unread.clearRetainingCapacity();
     // Inkling (inkling_mm_model): `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`.
@@ -98,7 +101,7 @@ fn parseNonMistralTagDialects(
     }
     // Muse-Glimmer ATEM (`<atem:invoke name="X">`): runs on full text (channel headers).
     if (calls.items.len == 0 and (text_limit == null or hasInvokeWithNameBefore(text, text_limit, ATEM_INVOKE.invoke))) {
-        try parseInvokeToolCalls(allocator, text, calls, ATEM_INVOKE);
+        try parseInvokeToolCalls(allocator, text, calls, declared, ATEM_INVOKE);
     }
     // gpt_oss / harmony (`to=functions.NAME<|channel|>commentary…<|message|>`).
     if (calls.items.len == 0 and (text_limit == null or hasOpenerBefore(text, text_limit, &.{ HARMONY_CHANNEL_TAG, "to=functions." }))) {
@@ -110,7 +113,7 @@ fn parseNonMistralTagDialects(
     if (calls.items.len > 0) return;
     // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`).
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{"<｜DSML｜"}))) {
-        try parseDsmlToolCalls(allocator, effective_text, calls);
+        try parseDsmlToolCalls(allocator, effective_text, calls, declared);
     }
     // Control-tag JSON tool calls (`<ctrl3>{"name":...,"arguments":...}<ctrl4>`).
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{CTRL_TOOL_OPEN}))) {
@@ -128,7 +131,7 @@ fn parseNonMistralTagDialects(
     // arg_key/arg_value body. When it matched, the generic scans are skipped
     // but the shared safety net at the bottom still runs.
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{ "<tool_call:", "<tool_calls:" }))) {
-        try parseHy3ToolCalls(allocator, effective_text, calls);
+        try parseHy3ToolCalls(allocator, effective_text, calls, declared);
     }
     const eff_loop_limit = eff_limit orelse effective_text.len;
     var search_pos: usize = if (calls.items.len > 0 or (eff_limit != null and !hasGenericToolTagBefore(effective_text, eff_limit)))
@@ -185,7 +188,7 @@ fn parseNonMistralTagDialects(
             }
             if (!matched) {
                 const origin = after_tool - "<tool".len;
-                if (try parseXmlElementTagToolCall(allocator, effective_text[origin..])) |etc| {
+                if (try parseXmlElementTagToolCall(allocator, effective_text[origin..], declared)) |etc| {
                     var call = etc.call;
                     call.span = .{ .start = origin, .end = origin + etc.consumed };
                     try calls.append(allocator, call);
@@ -329,7 +332,7 @@ fn parseNonMistralTagDialects(
             }
             if (mp_opt == null or std.mem.indexOf(u8, pre_mistral, "<function=") != null) {
                 if (!std.mem.startsWith(u8, std.mem.trimStart(u8, tail, " \t\n\r"), "{")) {
-                    if (parseHermesToolCall(allocator, tail)) |tc_in| {
+                    if (parseHermesToolCall(allocator, tail, declared)) |tc_in| {
                         var tc = tc_in;
                         tc.span = .{ .start = tag_origin, .end = effective_text.len };
                         try calls.append(allocator, tc);
@@ -339,7 +342,7 @@ fn parseNonMistralTagDialects(
                 }
             }
             if (mp_opt == null or std.mem.indexOf(u8, pre_mistral, "<tool_name>") != null) {
-                if (parseXmlElementToolCall(allocator, tail)) |tc_in| {
+                if (parseXmlElementToolCall(allocator, tail, declared)) |tc_in| {
                     var tc = tc_in;
                     tc.read = .cut;
                     tc.span = .{ .start = tag_origin, .end = effective_text.len };
@@ -410,7 +413,7 @@ fn parseNonMistralTagDialects(
         const body_trimmed = std.mem.trimStart(u8, body, " \t\n\r");
         const span_end = close.?.end;
         if (allow_hermes and !std.mem.startsWith(u8, body_trimmed, "{") and std.mem.indexOf(u8, body, "<function=") != null) {
-            if (parseHermesToolCall(allocator, body)) |tc| {
+            if (parseHermesToolCall(allocator, body, declared)) |tc| {
                 var call = tc;
                 call.inferred = collapsed_opener != null;
                 call.span = .{ .start = tag_origin, .end = span_end };
@@ -459,7 +462,7 @@ fn parseNonMistralTagDialects(
             }
         }
         if (!parsed_ok and allow_hermes) {
-            if (parseHermesToolCall(allocator, content)) |tc_in| {
+            if (parseHermesToolCall(allocator, content, declared)) |tc_in| {
                 var tc = tc_in;
                 tc.span = .{ .start = tag_origin, .end = span_end };
                 try calls.append(allocator, tc);
@@ -467,7 +470,7 @@ fn parseNonMistralTagDialects(
             }
         }
         if (!parsed_ok and allow_xml_elem) {
-            if (parseXmlElementToolCall(allocator, content)) |tc_in| {
+            if (parseXmlElementToolCall(allocator, content, declared)) |tc_in| {
                 var tc = tc_in;
                 tc.span = .{ .start = tag_origin, .end = span_end };
                 try calls.append(allocator, tc);
@@ -531,7 +534,7 @@ fn parseNonMistralTagDialects(
         if (std.mem.indexOf(u8, hermes_scope, "<function=") != null and
             std.mem.indexOf(u8, hermes_scope, "<parameter=") != null)
         {
-            if (parseHermesToolCall(allocator, effective_text)) |tc| {
+            if (parseHermesToolCall(allocator, effective_text, declared)) |tc| {
                 try calls.append(allocator, tc);
             }
         }
@@ -556,14 +559,14 @@ fn parseNonMistralTagDialects(
         else
             std.mem.indexOf(u8, effective_text, "<function") != null;
         if (!harmony_owned and has_fn_opener) {
-            try parseMiniCpm5ToolCalls(allocator, effective_text, calls);
+            try parseMiniCpm5ToolCalls(allocator, effective_text, calls, declared);
         }
     }
 
     // Anthropic's `<invoke>` is another family's dialect, so it runs after every native one:
     // inside one of their parameter values it is payload, never the call.
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{FUNCTION_CALLS_TAG}) or hasInvokeWithNameBefore(effective_text, eff_limit, BARE_INVOKE.invoke))) {
-        try parseInvokeToolCalls(allocator, effective_text, calls, BARE_INVOKE);
+        try parseInvokeToolCalls(allocator, effective_text, calls, declared, BARE_INVOKE);
     }
 
     const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
@@ -577,15 +580,29 @@ fn parseNonMistralTagDialects(
 
 /// Parse tool calls from model output text, stripping a leading think block if present.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
-    return parseToolCallsInner(allocator, text, true);
+    return parseToolCallsInner(allocator, text, true, .{});
+}
+
+/// `parseToolCalls` for a request that declares `tools_json`: text between tags gets the declared type.
+/// `strip_think` as `parseToolCalls`; false reads `text` as `parseToolCallsFromContent` does.
+pub fn parseToolCallsFor(allocator: std.mem.Allocator, text: []const u8, strip_think: bool, tools_json: ?[]const u8) !?[]ParsedToolCall {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var declared: Declared = .{};
+    if (tools_json) |tj| {
+        if (json_text.parseFromSliceLeaky(std.json.Value, arena.allocator(), tj, .{})) |tools| {
+            declared.tools = toolList(tools);
+        } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    }
+    return parseToolCallsInner(allocator, text, strip_think, declared);
 }
 
 /// Parse tool calls from post-think content whose reasoning block was already stripped.
 pub fn parseToolCallsFromContent(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
-    return parseToolCallsInner(allocator, text, false);
+    return parseToolCallsInner(allocator, text, false, .{});
 }
 
-fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_think: bool) !?[]ParsedToolCall {
+fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_think: bool, declared: Declared) !?[]ParsedToolCall {
     // Strip thinking blocks if present
     var effective_text = text;
     if (strip_think) {
@@ -617,7 +634,7 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
     var unread = std.ArrayList(CallSpan).empty;
     defer unread.deinit(allocator);
     if (findNextTopLevelMistralOpen(effective_text, 0)) |mistral_pos| {
-        try parseNonMistralTagDialects(allocator, text, effective_text, eff_offset + mistral_pos, mistral_pos, &calls, &unread);
+        try parseNonMistralTagDialects(allocator, text, effective_text, eff_offset + mistral_pos, mistral_pos, &calls, &unread, declared);
         if (calls.items.len == 0) {
             try parseMistralToolCalls(allocator, effective_text, &calls);
             if (eff_offset > 0) {
@@ -627,9 +644,9 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
                 }
             }
         }
-        if (calls.items.len == 0) try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls, &unread);
+        if (calls.items.len == 0) try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls, &unread, declared);
     } else {
-        try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls, &unread);
+        try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls, &unread, declared);
     }
     try appendUnread(allocator, &calls, unread.items, eff_offset);
 

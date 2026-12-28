@@ -230,10 +230,8 @@ fn parseToolCallsForRequestOpts(
     const stripped = if (strip_muse_reasoning) try chat_mod.withoutMuseReasoning(allocator, text) else null;
     defer if (stripped) |t| allocator.free(t);
     const src = stripped orelse text;
-    var parsed_calls = if (strip_think)
-        try chat_mod.parseToolCalls(allocator, src)
-    else
-        try chat_mod.parseToolCallsFromContent(allocator, src);
+    const typed_by = if (http_server.g_tool_autocorrect) tools_json else null;
+    var parsed_calls = try chat_mod.parseToolCallsFor(allocator, src, strip_think, typed_by);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own

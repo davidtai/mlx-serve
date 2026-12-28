@@ -18,8 +18,8 @@ const inklingTrailingNameRun = @import("inkling.zig").inklingTrailingNameRun;
 const dsmlAttr = @import("dsml.zig").dsmlAttr;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 const json_text = @import("../../../sdk/util/json_text.zig");
-const isJsonLiteral = json_text.isJsonLiteral;
 const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 // ── ATEM tool calls (Muse-Glimmer / `muse_glimmer`) ────────────────────
 //
@@ -32,8 +32,8 @@ const call_end = @import("call_end.zig");
 //
 // String parameters are RAW bytes (the reference explicitly does not strip
 // spaces — the Hermes trim gap stays Hermes'); lists/objects/bools/null/
-// numbers are spelled as JSON and keep their spelled type (the schema
-// coercion chokepoint still gets the final word). The parser keys on the
+// numbers are spelled as JSON. The declared type decides (`arg_type.fromText`),
+// the spelling only without one. The parser keys on the
 // INVOKE tag so a dropped wrapper still parses (delimiter-drop class), and
 // truncation salvages NAME + completed parameters — never fragment values.
 const InvokeDialect = struct {
@@ -43,8 +43,8 @@ const InvokeDialect = struct {
     invoke_close: []const u8,
     /// Not the model's own dialect: kept only when it names a declared tool (`filterInferredBySchema`).
     inferred: bool,
-    /// Every value that parses as JSON keeps its type; when false (Claude spells strings raw), only true/false/null/numbers do.
-    json_values: bool,
+    /// How a value without a declared type is read (Claude spells strings raw).
+    guess: arg_type.Guess,
     /// What may follow a closed invoke.
     after: []const call_end.Tag,
 
@@ -56,10 +56,10 @@ const InvokeDialect = struct {
         };
     }
 };
-pub const ATEM_INVOKE: InvokeDialect = .{ .invoke = "<atem:invoke", .param = "<atem:parameter", .param_close = "</atem:parameter>", .invoke_close = "</atem:invoke>", .inferred = false, .json_values = true, .after = &.{ .{ .lit = "<atem:" }, .{ .lit = "</atem:" }, .{ .lit = "<|" } } };
+pub const ATEM_INVOKE: InvokeDialect = .{ .invoke = "<atem:invoke", .param = "<atem:parameter", .param_close = "</atem:parameter>", .invoke_close = "</atem:invoke>", .inferred = false, .guess = .json,.after = &.{ .{ .lit = "<atem:" }, .{ .lit = "</atem:" }, .{ .lit = "<|" } } };
 /// Anthropic's spelling of the same grammar (`<function_calls><invoke name="X"><parameter name="k">`),
 /// which models trained on Claude transcripts emit in place of their own (qwen4_exp, #928).
-pub const BARE_INVOKE: InvokeDialect = .{ .invoke = "<invoke", .param = "<parameter", .param_close = "</parameter>", .invoke_close = "</invoke>", .inferred = true, .json_values = false, .after = &.{ .{ .lit = "<invoke", .rest = .attrs }, .{ .lit = "</function_calls>" } } };
+pub const BARE_INVOKE: InvokeDialect = .{ .invoke = "<invoke", .param = "<parameter", .param_close = "</parameter>", .invoke_close = "</invoke>", .inferred = true, .guess = .literal,.after = &.{ .{ .lit = "<invoke", .rest = .attrs }, .{ .lit = "</function_calls>" } } };
 pub const FUNCTION_CALLS_TAG = "<function_calls>";
 
 /// gpt_oss / harmony tool calls. Structurally unlike every other family here:
@@ -146,7 +146,7 @@ pub fn parseHarmonyToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
     }
 }
 
-pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), comptime d: InvokeDialect) !void {
+pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), declared: arg_type.Declared, comptime d: InvokeDialect) !void {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, d.invoke)) |inv| {
         const after_tag = inv + d.invoke.len;
@@ -190,7 +190,7 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
                 pos = after_tag;
                 continue;
             }
-            const pr = try invokeParamsToJson(allocator, body_all[0..body_end], d);
+            const pr = try invokeParamsToJson(allocator, body_all[0..body_end], declared, name_slice, d);
             args_json = if (pr.too_deep) null else pr.json;
             if (pr.too_deep) {
                 if (pr.json) |j| allocator.free(j);
@@ -233,12 +233,10 @@ const InvokeParamsResult = struct {
 };
 
 /// Assemble `<atem:parameter name="k">v</atem:parameter>` runs into a JSON
-/// object string. A value that parses as COMPLETE JSON keeps its spelled type
-/// (bare `<invoke>`: only true/false/null/numbers, as in Hermes XML); everything
-/// else is a raw string, exact bytes. Keys are escaped + deduped
+/// object string. Keys are escaped + deduped
 /// (last wins) via ObjectMap+Stringify, so emitted arguments are ALWAYS valid
 /// JSON. Returns null json when no complete parameter was found.
-fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d: InvokeDialect) !InvokeParamsResult {
+fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, declared: arg_type.Declared, tool: []const u8, comptime d: InvokeDialect) !InvokeParamsResult {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -270,14 +268,7 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
         if (json_text.isOverDeepJsonContainer(raw, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep = true;
         }
-        const typed = d.json_values or isJsonLiteral(std.mem.trim(u8, raw, " \t\r\n"));
-        const v: std.json.Value = if (!typed) .{ .string = raw } else json_text.parseFromSliceLeakyMaxDepth(
-            std.json.Value,
-            aa,
-            raw,
-            .{},
-            json_text.MAX_JSON_NESTING_DEPTH - 1,
-        ) catch std.json.Value{ .string = raw };
+        const v = try arg_type.fromText(aa, raw, declared, tool, pname, d.guess);
         if (v == .string and json_text.isOverDeepJsonContainer(v.string, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep = true;
         }

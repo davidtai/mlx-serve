@@ -2226,7 +2226,7 @@ test "format corpus: recorded model outputs across families" {
 
         // ── Tool calls (when calls parse, content is suppressed and only
         // tool deltas + reasoning are emitted). ──
-        var calls = try chat.parseToolCalls(allocator, raw);
+        var calls = try chat.parseToolCallsFor(allocator, raw, true, entry.tools_json);
         defer if (calls) |cs| {
             for (cs) |tc| {
                 allocator.free(tc.name);

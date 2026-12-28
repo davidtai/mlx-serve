@@ -154,6 +154,7 @@ fn pythonicLiteral(arena: std.mem.Allocator, raw: []const u8, depth: usize) (std
         return .{ .object = obj };
     }
 
+    if (json_text.isJsonNumber(s)) return .{ .number_string = s };
     if (std.fmt.parseInt(i64, s, 10)) |n| return .{ .integer = n } else |_| {}
     if (std.fmt.parseFloat(f64, s)) |f| return .{ .float = f } else |_| {}
     return .{ .string = s };

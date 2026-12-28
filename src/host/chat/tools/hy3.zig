@@ -10,6 +10,7 @@ const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const isBareToolName = @import("xml_element.zig").isBareToolName;
 const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 const NAME_END = [_]call_end.Tag{
     .{ .lit = "<tool_sep" },
@@ -27,7 +28,7 @@ const ARG_VALUE: call_end.Text = .{
     .after_call = &.{ .{ .lit = "<tool_call" }, .{ .lit = "</tool_calls" } },
 };
 
-pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), declared: arg_type.Declared) !void {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, "<tool_call")) |p| {
         const after_base = p + "<tool_call".len;
@@ -103,8 +104,10 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
             continue;
         }
 
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var args_map: std.json.ObjectMap = .empty;
-        defer args_map.deinit(allocator);
 
         // Consume a valid <tool_sep:sfx> if present; a mangled call that dropped
         // it (weak model — live REAP capture) starts the arg scan right at the
@@ -168,7 +171,7 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
             }
             i = av_close.end;
             if (key.len > 0 and args_map.getEntry(key) == null) {
-                try args_map.put(allocator, key, .{ .string = value });
+                try args_map.put(arena, key, try arg_type.fromText(arena, value, declared, name, key, .text));
             }
         }
 

@@ -8,10 +8,10 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const isPlausibleParamName = json_text.isPlausibleParamName;
-const isJsonLiteral = json_text.isJsonLiteral;
 const appendJsonString = json_text.appendJsonString;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 const PARAM_END = [_]call_end.Tag{.{ .lit = "</parameter>" }};
 const PARAM_VALUE: call_end.Text = .{
@@ -83,7 +83,7 @@ pub fn classifyHermesOpener(text: []const u8, after_eq: usize) HermesOpener {
     } };
 }
 
-pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?ParsedToolCall {
+pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8, declared: arg_type.Declared) ?ParsedToolCall {
     const fn_start_tag = "<function=";
     const fn_start = std.mem.indexOf(u8, block, fn_start_tag) orelse return null;
     const fn_info = switch (classifyHermesOpener(block, fn_start + fn_start_tag.len)) {
@@ -165,18 +165,12 @@ pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?Par
         appendJsonString(allocator, &args_map, p_name) catch return null;
         args_map.append(allocator, ':') catch return null;
 
-        // Whitespace around a NUMBER/BOOLEAN/null carries no meaning, so a
-        // padded scalar is still typed from its spelling. A STRING's own
+        // Whitespace around a NUMBER/BOOLEAN/null carries no meaning. A STRING's own
         // whitespace is PAYLOAD and ships verbatim: an `old_string` must match
         // the file "exactly, including indentation", and trimming it either
         // failed the edit or — worse — matched a different, un-indented
         // occurrence mid-line. Only the template framing is removed.
-        const literal_val = std.mem.trim(u8, p_val, " \t\r\n");
-        if (isJsonLiteral(literal_val)) {
-            args_map.appendSlice(allocator, literal_val) catch return null;
-        } else {
-            appendJsonString(allocator, &args_map, p_val) catch return null;
-        }
+        arg_type.append(allocator, &args_map, p_val, declared, fn_name, p_name, .literal) catch return null;
 
         param_search = p_val_start + p_val_end + "</parameter>".len;
     }
