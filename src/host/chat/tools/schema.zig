@@ -47,22 +47,23 @@ fn isScalarJsonType(want: []const u8) bool {
         std.mem.eql(u8, want, "number") or std.mem.eql(u8, want, "boolean");
 }
 
-/// The JSON type a property declares. `"type"` may be a union array
-/// (`["string","null"]`) — the first non-null entry wins. Absent/odd → null,
-/// which means "leave the value alone". Without a `"type"`, a `oneOf`/`anyOf`
-/// union declares one only when every non-null branch names the same.
+/// The one JSON type a property declares besides null, or null for "leave the
+/// value alone": a `"type"` list (`["string","null"]`) or, without a `"type"`, a
+/// `oneOf`/`anyOf` union declares one only when every non-null entry names it.
 fn declaredJsonType(prop: std.json.Value) ?[]const u8 {
     if (prop != .object) return null;
     const t = prop.object.get("type") orelse return unionJsonType(prop.object);
     switch (t) {
         .string => |s| return s,
         .array => |arr| {
+            var only: ?[]const u8 = null;
             for (arr.items) |item| {
-                if (item != .string) continue;
-                if (std.mem.eql(u8, item.string, "null")) continue;
-                return item.string;
+                if (item != .string or std.mem.eql(u8, item.string, "null")) continue;
+                if (only) |o| {
+                    if (!std.mem.eql(u8, o, item.string)) return null;
+                } else only = item.string;
             }
-            return null;
+            return only;
         },
         else => return null,
     }
@@ -1367,9 +1368,7 @@ test "coerceToolArgsToSchema: quoted integer/number strings coerce to numeric" {
 }
 
 test "coerceToolArgsToSchema: nullable union type [\"string\",\"null\"] coerces to the non-null member" {
-    // Real schemas declare optional params as a type UNION. declaredJsonType
-    // picks the first non-null member, so a boolean-spelled value under
-    // ["boolean","null"] still coerces.
+    // Real schemas declare optional params as a type UNION with null.
     const allocator = testing.allocator;
     const tools =
         \\[{"type":"function","function":{"name":"E","parameters":{"type":"object","properties":{"flag":{"type":["boolean","null"]},"note":{"type":["string","null"]}}}}}]
@@ -1414,9 +1413,44 @@ test "coerceToolArgsToSchema: an object param declared as a oneOf union coerces 
     try testing.expectEqualStrings("ls", req.object.get("command").?.string);
 }
 
-test "declaredJsonType: a oneOf/anyOf union declares a type only when its branches agree" {
+test "coerceToolArgsToSchema: a value of any type in a two-type list is byte-unchanged" {
+    const allocator = testing.allocator;
+    const cases = [_]struct { types: []const u8, value: []const u8 }{
+        .{ .types = "[\"string\",\"integer\"]", .value = "42" },
+        .{ .types = "[\"string\",\"integer\"]", .value = "\"42\"" },
+        .{ .types = "[\"integer\",\"string\"]", .value = "42" },
+        .{ .types = "[\"integer\",\"string\"]", .value = "\"42\"" },
+        .{ .types = "[\"string\",\"boolean\"]", .value = "true" },
+        .{ .types = "[\"array\",\"string\",\"null\"]", .value = "\"[1]\"" },
+    };
+    for (cases) |c| {
+        const tools = try std.fmt.allocPrint(allocator, "[{{\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"id\":{{\"type\":{s}}}}}}}}}}}]", .{c.types});
+        defer allocator.free(tools);
+        const raw = try std.fmt.allocPrint(allocator, "<tool_call>{{\"name\":\"lookup\",\"arguments\":{{\"id\":{s}}}}}</tool_call>", .{c.value});
+        defer allocator.free(raw);
+        const calls = (try parseToolCalls(allocator, raw)).?;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        const before = try allocator.dupe(u8, calls[0].arguments);
+        defer allocator.free(before);
+        try coerceToolArgsToSchema(allocator, calls, tools);
+        try testing.expectEqualStrings(before, calls[0].arguments);
+    }
+}
+
+test "declaredJsonType: a type list or a oneOf/anyOf union declares a type only when it names one" {
     const allocator = testing.allocator;
     const cases = [_]struct { schema: []const u8, want: ?[]const u8 }{
+        .{ .schema = "{\"type\":[\"null\",\"string\"]}", .want = "string" },
+        .{ .schema = "{\"type\":[\"string\",\"string\"]}", .want = "string" },
+        .{ .schema = "{\"type\":[\"string\",\"integer\"]}", .want = null },
+        .{ .schema = "{\"type\":[\"null\"]}", .want = null },
+        .{ .schema = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":[\"string\",\"integer\"]}]}", .want = null },
         .{ .schema = "{\"oneOf\":[{\"type\":\"object\"},{\"type\":\"object\"}]}", .want = "object" },
         .{ .schema = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"null\"}]}", .want = "string" },
         .{ .schema = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\"}]}", .want = null },
