@@ -127,7 +127,7 @@ pub fn appendJsonToolCallArray(
     arr_text: []const u8,
     calls: *std.ArrayList(ParsedToolCall),
 ) !ArrayParseResult {
-    const parsed = json_text.parseFromSlice(std.json.Value, allocator, arr_text, .{}) catch |err| {
+    const parsed = json_text.parseFromSlice(std.json.Value, allocator, arr_text, .{ .parse_numbers = false }) catch |err| {
         if (err == error.NestingTooDeep) return .unreadable;
         return .not_json_array;
     };
@@ -217,7 +217,7 @@ pub fn parseLooseJsonObject(
 ) ?std.json.Parsed(std.json.Value) {
     const repaired = looseRepairToolCallJson(allocator, text) orelse return null;
     defer allocator.free(repaired);
-    const reparsed = json_text.parseFromSlice(std.json.Value, allocator, repaired, .{}) catch return null;
+    const reparsed = json_text.parseFromSlice(std.json.Value, allocator, repaired, .{ .parse_numbers = false }) catch return null;
     if (reparsed.value != .object) {
         reparsed.deinit();
         return null;
@@ -465,7 +465,8 @@ pub fn tryParseJsonToolCallWithMode(
     allow_complete_unbalanced: bool,
 ) ?ParsedToolCall {
     var read: ReadStatus = .whole;
-    var parsed = json_text.parseFromSlice(std.json.Value, allocator, text, .{}) catch |err| blk: {
+    // The arguments are written out again below, so every parse here keeps the digits of a number.
+    var parsed = json_text.parseFromSlice(std.json.Value, allocator, text, .{ .parse_numbers = false }) catch |err| blk: {
         if (err == error.NestingTooDeep) {
             const name = truncatedJsonCallNameUnchecked(text) orelse return null;
             const name_owned = allocator.dupe(u8, name) catch return null;
@@ -488,7 +489,7 @@ pub fn tryParseJsonToolCallWithMode(
         // Repairs are cheap and run only on the parse-failure path.
         if (repairBrokenToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
-            if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
+            if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{ .parse_numbers = false })) |reparsed| {
                 read = .repaired;
                 break :blk reparsed;
             } else |_| {}
@@ -500,7 +501,7 @@ pub fn tryParseJsonToolCallWithMode(
         //      mis-recovery that yields invalid JSON is silently discarded.
         if (looseRepairToolCallJson(allocator, text)) |repaired| {
             defer allocator.free(repaired);
-            if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{})) |reparsed| {
+            if (json_text.parseFromSlice(std.json.Value, allocator, repaired, .{ .parse_numbers = false })) |reparsed| {
                 log.info("  [tool-parse] loose-repair recovered mangled tool-call JSON (raw control bytes / unescaped quotes)\n", .{});
                 read = .repaired;
                 break :blk reparsed;
@@ -509,7 +510,7 @@ pub fn tryParseJsonToolCallWithMode(
         if (!allow_complete_unbalanced) return null;
         const completed = completeUnbalancedJsonObject(allocator, text) orelse return null;
         defer allocator.free(completed);
-        const reparsed = json_text.parseFromSlice(std.json.Value, allocator, completed, .{}) catch return null;
+        const reparsed = json_text.parseFromSlice(std.json.Value, allocator, completed, .{ .parse_numbers = false }) catch return null;
         read = .repaired;
         break :blk reparsed;
     };

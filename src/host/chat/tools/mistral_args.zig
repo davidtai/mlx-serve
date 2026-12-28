@@ -13,6 +13,7 @@ const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
 const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+const call_end = @import("call_end.zig");
 
 fn isValidToolName(name: []const u8) bool {
     if (name.len == 0 or name.len > 128) return false;
@@ -152,30 +153,8 @@ fn enclosingJsonStringEnd(text: []const u8, target: usize) ?usize {
 /// Find the next `[TOOL_CALLS]` at or after `json_start` that occurs OUTSIDE a JSON string literal
 /// (starting at the `{` of an unbalanced/truncated JSON object), or `text.len` if none.
 fn findNextUnquotedMistralOpen(text: []const u8, json_start: usize) usize {
-    var in_str = false;
-    var esc = false;
-    var i = json_start;
-    while (i < text.len) : (i += 1) {
-        const c = text[i];
-        if (esc) {
-            esc = false;
-            continue;
-        }
-        if (in_str) {
-            if (c == '\\') {
-                esc = true;
-            } else if (c == '"') {
-                in_str = false;
-            }
-            continue;
-        }
-        if (c == '"') {
-            in_str = true;
-            continue;
-        }
-        if (std.mem.startsWith(u8, text[i..], MISTRAL_TOOL_OPEN)) return i;
-    }
-    return text.len;
+    const hit = call_end.find(text, json_start, &.{.{ .lit = MISTRAL_TOOL_OPEN }}, .{ .quoted = &.{.{ .lit = "\"" }} });
+    return if (hit) |h| h.at else text.len;
 }
 
 /// Find the next `[TOOL_CALLS]` at or after `from` that is NOT inside a quoted JSON string literal

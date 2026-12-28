@@ -6,6 +6,8 @@ const json_text = @import("../../../sdk/util/json_text.zig");
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
+const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 /// DSV4-Flash XML-element tool form: the body of a `<tool_calls>`-style
 /// wrapper carries the tool name and each argument as plain child elements —
@@ -35,6 +37,7 @@ const xml_tag_reserved_names = [_][]const u8{
 pub fn parseXmlElementTagToolCall(
     allocator: std.mem.Allocator,
     slice: []const u8,
+    declared: arg_type.Declared,
 ) !?struct { call: ParsedToolCall, consumed: usize } {
     std.debug.assert(std.mem.startsWith(u8, slice, "<tool"));
     const name_start = "<tool_".len;
@@ -53,11 +56,16 @@ pub fn parseXmlElementTagToolCall(
     if (tool_name.len + "</tool_>".len > close_buf.len) return null;
     const close_tag = std.fmt.bufPrint(&close_buf, "</tool_{s}>", .{tool_name}) catch return null;
     const body_start = name_end + 1;
-    const close_rel = std.mem.indexOf(u8, slice[body_start..], close_tag) orelse return null;
-    const body = slice[body_start .. body_start + close_rel];
+    const is_json = std.mem.startsWith(u8, std.mem.trimStart(u8, slice[body_start..], " \t\r\n"), "{");
+    const ends = [_]call_end.Tag{.{ .lit = close_tag }};
+    const close = (if (is_json)
+        call_end.find(slice, body_start, &ends, .json)
+    else
+        try call_end.findElementsEnd(allocator, slice, body_start, &ends)) orelse return null;
+    const body = slice[body_start..close.at];
     var read: ReadStatus = .whole;
     var too_deep = false;
-    const args = parseXmlElementArgsJson(allocator, body, &too_deep) orelse blk: {
+    const args = parseXmlElementArgsJson(allocator, body, declared, tool_name, &too_deep) orelse blk: {
         // JSON-args body variant of the same form, also captured live:
         // `<tool_write>\n{"path": …, "content": …}\n</tool_write>`. The whole
         // object IS the args. The trimmed body must START with `{` so prose
@@ -81,7 +89,7 @@ pub fn parseXmlElementTagToolCall(
         allocator.free(args);
         return null;
     };
-    const consumed = body_start + close_rel + close_tag.len;
+    const consumed = close.end;
     return .{
         .call = .{ .name = name_owned, .arguments = args, .read = read, .span = .{ .start = 0, .end = consumed } },
         .consumed = consumed,
@@ -94,32 +102,25 @@ pub fn parseXmlElementTagToolCall(
 /// value. Returns null unless every non-whitespace byte belongs to an element
 /// and at least one element is present — a plain-text body must never
 /// produce arguments.
-fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, too_deep: *bool) ?[]u8 {
+fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, declared: arg_type.Declared, tool: []const u8, too_deep: *bool) ?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var args_map: std.json.ObjectMap = .empty;
-    defer args_map.deinit(allocator);
     var count: usize = 0;
     var i: usize = 0;
-    while (i < body.len) {
-        while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-        if (i >= body.len) break;
-        if (body[i] != '<') return null;
-        const key_start = i + 1;
-        var j = key_start;
-        while (j < body.len and (std.ascii.isAlphanumeric(body[j]) or body[j] == '_')) j += 1;
-        if (j == key_start or j >= body.len or body[j] != '>') return null;
-        const key = body[key_start..j];
-        const val_start = j + 1;
-        var close_buf: [64]u8 = undefined;
-        if (key.len + 3 > close_buf.len) return null;
-        const close_tag = std.fmt.bufPrint(&close_buf, "</{s}>", .{key}) catch return null;
-        const rel = std.mem.indexOf(u8, body[val_start..], close_tag) orelse return null;
-        const val = body[val_start .. val_start + rel];
+    var elements = call_end.Elements.init(arena, body) catch return null;
+    while (!elements.atEnd(i)) {
+        const element = elements.next(i) orelse return null;
+        const key = element.key;
+        const val = element.value;
+        i = element.end;
         if (json_text.isOverDeepJsonContainer(val, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
             too_deep.* = true;
         }
-        args_map.put(allocator, key, .{ .string = val }) catch return null;
+        const typed = arg_type.fromText(arena, val, declared, tool, key, .text) catch return null;
+        args_map.put(arena, key, typed) catch return null;
         count += 1;
-        i = val_start + rel + close_tag.len;
     }
     if (count == 0) return null;
     if (too_deep.*) return allocator.dupe(u8, "{}") catch null;
@@ -146,36 +147,29 @@ fn parseXmlElementArgsJson(allocator: std.mem.Allocator, body: []const u8, too_d
 /// Earliest position at/after `from` where any of `needles` occurs, or null.
 pub fn isBareToolName(body: []const u8) bool {
     const name = std.mem.trim(u8, body, " \t\n\r");
-    if (name.len == 0) return false;
+    // `<tool_call>...</tool_call>` is prose about the format.
+    var has_letter = false;
     for (name) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.')) return false;
+        if (std.ascii.isAlphanumeric(c)) has_letter = true else if (c != '_' and c != '-' and c != '.') return false;
     }
-    return true;
+    return has_letter;
 }
 
-pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?ParsedToolCall {
+pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8, declared: arg_type.Declared) ?ParsedToolCall {
     var name: ?[]const u8 = null;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var args_map: std.json.ObjectMap = .empty;
-    defer args_map.deinit(allocator);
     var too_deep = false;
 
     var i: usize = 0;
-    while (i < body.len) {
-        while (i < body.len and std.ascii.isWhitespace(body[i])) i += 1;
-        if (i >= body.len) break;
-        if (body[i] != '<') return null;
-        const key_start = i + 1;
-        var j = key_start;
-        while (j < body.len and (std.ascii.isAlphanumeric(body[j]) or body[j] == '_')) j += 1;
-        if (j == key_start or j >= body.len or body[j] != '>') return null;
-        const key = body[key_start..j];
-        const val_start = j + 1;
-        var close_buf: [64]u8 = undefined;
-        if (key.len + 3 > close_buf.len) return null;
-        const close_tag = std.fmt.bufPrint(&close_buf, "</{s}>", .{key}) catch return null;
-        const rel = std.mem.indexOf(u8, body[val_start..], close_tag) orelse return null;
-        const value = body[val_start .. val_start + rel];
-        i = val_start + rel + close_tag.len;
+    var elements = call_end.Elements.init(arena, body) catch return null;
+    while (!elements.atEnd(i)) {
+        const element = elements.next(i) orelse return null;
+        const key = element.key;
+        const value = element.value;
+        i = element.end;
 
         if (std.mem.eql(u8, key, "tool_name") or std.mem.eql(u8, key, "name") or std.mem.eql(u8, key, "tool")) {
             if (name != null) return null;
@@ -186,11 +180,16 @@ pub fn parseXmlElementToolCall(allocator: std.mem.Allocator, body: []const u8) ?
             if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
                 too_deep = true;
             }
-            args_map.put(allocator, key, .{ .string = value }) catch return null;
+            args_map.put(arena, key, .{ .string = value }) catch return null;
         }
     }
 
     const n = name orelse return null;
+    // The name can stand behind the arguments, so their types come last.
+    var it = args_map.iterator();
+    while (it.next()) |e| {
+        e.value_ptr.* = arg_type.fromText(arena, e.value_ptr.string, declared, n, e.key_ptr.*, .text) catch return null;
+    }
     const args_str = if (too_deep)
         (allocator.dupe(u8, "{}") catch return null)
     else

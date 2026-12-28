@@ -198,6 +198,26 @@ pub fn parseToolCallsFromSplit(
     return parseToolCallsForDialect(allocator, split.final_text, split.content_for_tools, dialect, opens_think, tools_json, allow_parallel);
 }
 
+/// Leave out the blocks that the parser could not read: they have no name to call.
+fn dropUnread(allocator: std.mem.Allocator, calls: []chat_mod.ParsedToolCall) ![]chat_mod.ParsedToolCall {
+    var kept: usize = 0;
+    for (calls) |tc| kept += @intFromBool(tc.name.len > 0);
+    if (kept == calls.len) return calls;
+    const out = try allocator.alloc(chat_mod.ParsedToolCall, kept);
+    var i: usize = 0;
+    for (calls) |tc| {
+        if (tc.name.len > 0) {
+            out[i] = tc;
+            i += 1;
+        } else {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+    }
+    allocator.free(calls);
+    return out;
+}
+
 fn parseToolCallsForRequestOpts(
     allocator: std.mem.Allocator,
     text: []const u8,
@@ -210,14 +230,13 @@ fn parseToolCallsForRequestOpts(
     const stripped = if (strip_muse_reasoning) try chat_mod.withoutMuseReasoning(allocator, text) else null;
     defer if (stripped) |t| allocator.free(t);
     const src = stripped orelse text;
-    var parsed_calls = if (strip_think)
-        try chat_mod.parseToolCalls(allocator, src)
-    else
-        try chat_mod.parseToolCallsFromContent(allocator, src);
+    const typed_by = if (http_server.g_tool_autocorrect) tools_json else null;
+    var parsed_calls = try chat_mod.parseToolCallsFor(allocator, src, strip_think, typed_by);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own
     // heuristic's false positive, not the model's output.
+    if (parsed_calls) |c| parsed_calls = try dropUnread(allocator, c);
     if (parsed_calls) |c| {
         if (tools_json) |tj| parsed_calls = try chat_mod.filterInferredBySchema(allocator, c, tj);
     }
@@ -255,6 +274,21 @@ fn parseToolCallsForRequestOpts(
 }
 
 // ── tests ──
+
+test "a block that the parser could not read is not a call of the request" {
+    const allocator = std.testing.allocator;
+    const text = "<tool_call>{\"path\":\"a\"}</tool_call>\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+    const calls = (try parseToolCallsForRequest(allocator, text, null, true)).?;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("get_weather", calls[0].name);
+}
 
 test "streamed tool-call delta escapes the name and arguments (#748)" {
     const allocator = std.testing.allocator;

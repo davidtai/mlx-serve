@@ -9,6 +9,18 @@ const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const stripHermesValueFraming = @import("hermes.zig").stripHermesValueFraming;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
+
+const PARAM_CLOSE = [_]call_end.Tag{.{ .lit = "</param>" }};
+const FUNCTION_CLOSE = [_]call_end.Tag{.{ .lit = "</function>" }};
+/// CDATA exists to carry a closing tag; a plain value may contain one too.
+const PARAM_VALUE: call_end.Text = .{
+    .bound = &.{.{ .lit = "<param", .rest = .attrs }},
+    .call_end = &FUNCTION_CLOSE,
+    .after_call = &.{.{ .lit = "<function", .rest = .attrs }},
+    .cdata = true,
+};
 
 /// MiniCPM5 V3 XML tool calls — attribute-quoted, one call per `<function>`
 /// tag, no outer wrapper:
@@ -35,7 +47,7 @@ const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 /// COMPLETE `<param>…</param>` pairs before the cut still recover (mirrors
 /// `parseHy3ToolCalls`'s `call_end` fallback); a partial trailing value is
 /// never salvaged.
-pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), declared: arg_type.Declared) !void {
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, text, pos, "<function")) |p| {
         const after = p + "<function".len;
@@ -62,12 +74,19 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
         }
 
         const body_start = tag_end + 1;
-        const close_pos = miniCpm5FindCloseTag(text, body_start, "</function>");
-        const body_end = if (close_pos) |cp| cp else text.len;
+        const close = call_end.find(text, body_start, &FUNCTION_CLOSE, .{ .call = .{
+            .arg = PARAM_VALUE.bound,
+            .value_end = &PARAM_CLOSE,
+            .value = PARAM_VALUE,
+        } });
+        const close_pos: ?usize = if (close) |hit| hit.at else null;
+        const body_end = close_pos orelse text.len;
         const body = text[body_start..body_end];
 
+        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var args_map: std.json.ObjectMap = .empty;
-        defer args_map.deinit(allocator);
 
         var pscan: usize = 0;
         var param_truncated = false;
@@ -88,19 +107,19 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
                 continue;
             };
             const p_val_start = p_tag_end + 1;
-            const p_close_pos = miniCpm5FindCloseTag(body, p_val_start, "</param>") orelse {
+            const p_close = call_end.find(body, p_val_start, &PARAM_CLOSE, .{ .text = PARAM_VALUE }) orelse {
                 param_truncated = true;
                 break;
             };
-            const value = miniCpm5ParamValue(body[p_val_start..p_close_pos]);
+            const value = miniCpm5ParamValue(body[p_val_start..p_close.at]);
             if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
                 too_deep = true;
             }
 
             if (p_name.len > 0 and args_map.getEntry(p_name) == null) {
-                try args_map.put(allocator, p_name, .{ .string = value });
+                try args_map.put(arena, p_name, try arg_type.fromText(arena, value, declared, fn_name, p_name, .text));
             }
-            pscan = p_close_pos + "</param>".len;
+            pscan = p_close.end;
         }
 
         // An UNCLOSED function is salvaged only with EVIDENCE that a call was
@@ -153,33 +172,6 @@ pub fn parseMiniCpm5ToolCalls(allocator: std.mem.Allocator, text: []const u8, ca
         });
 
         pos = next_pos;
-    }
-}
-
-/// Find `close_tag` (`</param>` or `</function>`) starting at `from`,
-/// skipping over the payload of any `<![CDATA[ … ]]>` span encountered along
-/// the way. A CDATA payload may legitimately contain the literal closing-tag
-/// text — e.g. a `write_file` call whose content documents this very XML
-/// format, or writes an unrelated `</param>`-shaped snippet — and CDATA's
-/// whole purpose is to carry such content safely; a naive substring search
-/// would truncate the value/call at that inner occurrence. An unterminated
-/// CDATA open (no matching `]]>`) has no knowable end, so the search gives
-/// up (null) rather than guess — the caller's existing truncation path
-/// already treats "no close found" as EOS/max_tokens truncation.
-fn miniCpm5FindCloseTag(haystack: []const u8, from: usize, close_tag: []const u8) ?usize {
-    var i = from;
-    while (true) {
-        const cdata_at = std.mem.indexOfPos(u8, haystack, i, "<![CDATA[");
-        const close_at = std.mem.indexOfPos(u8, haystack, i, close_tag);
-        if (cdata_at) |cd| {
-            if (close_at == null or cd < close_at.?) {
-                const payload_start = cd + "<![CDATA[".len;
-                const end_pos = std.mem.indexOfPos(u8, haystack, payload_start, "]]>") orelse return null;
-                i = end_pos + "]]>".len;
-                continue;
-            }
-        }
-        return close_at;
     }
 }
 

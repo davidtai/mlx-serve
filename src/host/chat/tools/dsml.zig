@@ -8,6 +8,8 @@ const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const ReadStatus = @import("parse.zig").ReadStatus;
 const json_text = @import("../../../sdk/util/json_text.zig");
 const appendJsonString = json_text.appendJsonString;
+const call_end = @import("call_end.zig");
+const arg_type = @import("arg_type.zig");
 
 /// Inkling tool calls: `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`
 /// per call (one message each; parallel calls are consecutive messages). The
@@ -22,7 +24,14 @@ const DsmlTag = struct { open: []const u8, name: []const u8 };
 const DSML_INVOKE_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "invoke" };
 const DSML_INVOKE_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "invoke>" };
 const DSML_PARAM_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "parameter" };
-const DSML_PARAM_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "parameter>" };
+const DSML_PARAM_CLOSE = [_]call_end.Tag{ .{ .lit = "</｜DSML｜parameter>" }, .{ .lit = "</｜DSML｜ parameter>" } };
+const DSML_VALUE: call_end.Text = .{
+    .bound = &.{ .{ .lit = "<｜DSML｜parameter" }, .{ .lit = "<｜DSML｜ parameter" } },
+    // A dropped invoke close: the next call or the wrapper's end follows.
+    .next = &.{ .{ .lit = "<｜DSML｜" }, .{ .lit = "</｜DSML｜tool_calls>" }, .{ .lit = "</｜DSML｜ calls>" } },
+    .call_end = &.{ .{ .lit = "</｜DSML｜invoke>" }, .{ .lit = "</｜DSML｜ invoke>" } },
+    .after_call = &.{ .{ .lit = "<｜DSML｜" }, .{ .lit = "</｜DSML｜" } },
+};
 
 const DsmlHit = struct { at: usize, end: usize };
 
@@ -67,13 +76,14 @@ pub fn dsmlAttr(seg: []const u8, comptime key: []const u8) ?[]const u8 {
 ///   `<｜DSML｜parameter name="k" string="true|false">v</｜DSML｜parameter>`.
 /// string="true" values are raw text (JSON-escaped here); string="false"
 /// values are already JSON (validated; invalid degrades to an honest string).
+/// Without the attribute (mangled opener) the declared type decides.
 /// House conventions: the parser keys on the INVOKE marker (a dropped
 /// wrapper or invoke-close still parses — delimiter-drop class), values run
 /// to the CONFIRMED closing tag (rich values with `<`/newlines survive),
 /// truncation salvages NAME + completed pairs (fragments dropped), keys are
 /// escaped + deduped (last wins) so emitted arguments are ALWAYS valid JSON.
-pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
-    const Param = struct { key: []const u8, value: []const u8, is_string: bool };
+pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), declared: arg_type.Declared) !void {
+    const Param = struct { key: []const u8, value: []const u8, is_string: ?bool };
     var pos: usize = 0;
     while (dsmlFind(text, pos, DSML_INVOKE_TAG)) |inv| {
         var p = inv.end;
@@ -126,10 +136,19 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
             const pkey = dsmlAttr(attrs, "name");
             const pstring = dsmlAttr(attrs, "string");
             const vstart = ptag_end + 1;
-            const vclose = dsmlFind(text, vstart, DSML_PARAM_CLOSE) orelse {
-                // unterminated value = server-cut fragment; drop it, end scan
+            const is_string: ?bool = if (pstring) |sf| !std.mem.eql(u8, sf, "false") else null;
+            const value_end: ?call_end.Hit = if (is_string == false) blk: {
+                const hit = call_end.find(text, vstart, &DSML_PARAM_CLOSE, .json);
+                const call = call_end.find(text, vstart, DSML_VALUE.call_end, .json) orelse break :blk hit;
+                break :blk if (hit != null and hit.?.at < call.at) hit else null;
+            } else call_end.find(text, vstart, &DSML_PARAM_CLOSE, .{ .text = DSML_VALUE });
+            const vclose = value_end orelse {
+                // Unterminated value: drop it. The next call starts behind the end of this one, if it has one.
                 param_truncated = true;
-                p = text.len;
+                if (call_end.unclosedCallEnd(text, vstart, DSML_VALUE)) |call| {
+                    closed_invoke = true;
+                    p = call.end;
+                } else p = text.len;
                 break;
             };
             q = vclose.end;
@@ -138,12 +157,6 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
                 if (json_text.isOverDeepJsonContainer(value, json_text.MAX_JSON_NESTING_DEPTH - 1)) {
                     too_deep = true;
                 }
-                // string attr absent (mangled opener): treat JSON-parseable
-                // values as JSON, everything else as a string.
-                const is_string = if (pstring) |sf|
-                    !std.mem.eql(u8, sf, "false")
-                else
-                    !dsmlValueIsJson(allocator, value);
                 // dedup: last wins
                 var replaced = false;
                 for (params.items) |*prm| {
@@ -171,7 +184,11 @@ pub fn parseDsmlToolCalls(allocator: std.mem.Allocator, text: []const u8, calls:
                 if (i > 0) try out.append(allocator, ',');
                 try appendJsonString(allocator, &out, prm.key);
                 try out.append(allocator, ':');
-                if (!prm.is_string and dsmlValueIsJson(allocator, prm.value)) {
+                const is_string = prm.is_string orelse {
+                    try arg_type.append(allocator, &out, prm.value, declared, name, prm.key, .json);
+                    continue;
+                };
+                if (!is_string and dsmlValueIsJson(allocator, prm.value)) {
                     try out.appendSlice(allocator, std.mem.trim(u8, prm.value, " \t\n\r"));
                 } else {
                     try appendJsonString(allocator, &out, prm.value);

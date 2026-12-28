@@ -14,9 +14,8 @@ const looseRepairContainer = @import("json_repair.zig").looseRepairContainer;
 /// The tool's JSON-Schema `parameters` object (Anthropic `input_schema` too).
 /// Callers that need only the property map use `toolPropertiesFor`; the hoist
 /// also needs `required`, which lives beside `properties` here.
-fn toolParametersFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMap {
-    if (tools != .array) return null;
-    for (tools.array.items) |tool_val| {
+fn toolParametersFor(tools: []const std.json.Value, name: []const u8) ?std.json.ObjectMap {
+    for (tools) |tool_val| {
         if (tool_val != .object) continue;
         const func = blk: {
             if (tool_val.object.get("function")) |f| {
@@ -33,11 +32,16 @@ fn toolParametersFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMa
     return null;
 }
 
-fn toolPropertiesFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMap {
+pub fn toolPropertiesFor(tools: []const std.json.Value, name: []const u8) ?std.json.ObjectMap {
     const params = toolParametersFor(tools, name) orelse return null;
     const props = params.get("properties") orelse return null;
     if (props != .object) return null;
     return props.object;
+}
+
+/// The entries of a parsed tools array; none when it is not an array.
+pub fn toolList(tools: std.json.Value) []const std.json.Value {
+    return if (tools == .array) tools.array.items else &.{};
 }
 
 /// The types a misplaced value may be hoisted on. A required OBJECT/ARRAY param
@@ -47,10 +51,32 @@ fn isScalarJsonType(want: []const u8) bool {
         std.mem.eql(u8, want, "number") or std.mem.eql(u8, want, "boolean");
 }
 
+/// The types `coerceValueToType` knows.
+pub fn isModelledType(want: []const u8) bool {
+    return isScalarJsonType(want) or std.mem.eql(u8, want, "array") or std.mem.eql(u8, want, "object");
+}
+
+/// Does the property declare null as one of its types (in `"type"`, else in `oneOf`/`anyOf`)?
+pub fn allowsNull(prop: std.json.Value) bool {
+    if (prop != .object) return false;
+    if (prop.object.get("type")) |t| switch (t) {
+        .string => |s| return std.mem.eql(u8, s, "null"),
+        .array => |arr| {
+            for (arr.items) |item| if (item == .string and std.mem.eql(u8, item.string, "null")) return true;
+            return false;
+        },
+        else => return false,
+    };
+    const branches = prop.object.get("oneOf") orelse prop.object.get("anyOf") orelse return false;
+    if (branches != .array) return false;
+    for (branches.array.items) |b| if (allowsNull(b)) return true;
+    return false;
+}
+
 /// The one JSON type a property declares besides null, or null for "leave the
 /// value alone": a `"type"` list (`["string","null"]`) or, without a `"type"`, a
 /// `oneOf`/`anyOf` union declares one only when every non-null entry names it.
-fn declaredJsonType(prop: std.json.Value) ?[]const u8 {
+pub fn declaredJsonType(prop: std.json.Value) ?[]const u8 {
     if (prop != .object) return null;
     const t = prop.object.get("type") orelse return unionJsonType(prop.object);
     switch (t) {
@@ -107,8 +133,8 @@ fn parseContainerAllowingRepeats(allocator: std.mem.Allocator, text: []const u8)
     // Cap container depth at MAX - 1 so embedding inside the top-level arguments
     // object (`coerceToolArgsToSchema`) stays <= MAX_JSON_NESTING_DEPTH.
     const max_container_depth = json_text.MAX_JSON_NESTING_DEPTH - 1;
-    var first = json_text.parseFromSliceMaxDepth(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_first }, max_container_depth) catch return null;
-    var last = json_text.parseFromSliceMaxDepth(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_last }, max_container_depth) catch {
+    var first = json_text.parseFromSliceMaxDepth(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_first, .parse_numbers = false }, max_container_depth) catch return null;
+    var last = json_text.parseFromSliceMaxDepth(std.json.Value, allocator, text, .{ .duplicate_field_behavior = .use_last, .parse_numbers = false }, max_container_depth) catch {
         first.deinit();
         return null;
     };
@@ -133,8 +159,8 @@ fn parseContainerAllowingRepeats(allocator: std.mem.Allocator, text: []const u8)
 /// Coerce ONE value to the declared type. Returns null when the value already
 /// matches or the spelling is undecidable. Parsed sub-documents go to `docs`,
 /// freed by the caller AFTER the object is re-serialized, because the returned
-/// Value borrows them.
-fn coerceValueToType(
+/// Value borrows them. Numbers keep their digits.
+pub fn coerceValueToType(
     allocator: std.mem.Allocator,
     v: std.json.Value,
     want: []const u8,
@@ -192,7 +218,9 @@ fn coerceValueToType(
     if (std.mem.eql(u8, want, "integer")) {
         return switch (v) {
             .string => |s| blk: {
-                const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\r\n"), 10) catch break :blk null;
+                const t = std.mem.trim(u8, s, " \t\r\n");
+                if (isIntegerText(t)) break :blk std.json.Value{ .number_string = t };
+                const n = std.fmt.parseInt(i64, t, 10) catch break :blk null;
                 break :blk std.json.Value{ .integer = n };
             },
             else => null,
@@ -202,6 +230,7 @@ fn coerceValueToType(
         return switch (v) {
             .string => |s| blk: {
                 const t = std.mem.trim(u8, s, " \t\r\n");
+                if (json_text.isJsonNumber(t)) break :blk std.json.Value{ .number_string = t };
                 if (std.fmt.parseInt(i64, t, 10)) |n| break :blk std.json.Value{ .integer = n } else |_| {}
                 const f = std.fmt.parseFloat(f64, t) catch break :blk null;
                 if (std.math.isNan(f) or std.math.isInf(f)) break :blk null; // not representable in JSON
@@ -224,10 +253,15 @@ fn coerceValueToType(
     return null; // a type we don't model — never guessed
 }
 
+/// A JSON number without a fraction or an exponent, of any length.
+fn isIntegerText(s: []const u8) bool {
+    return json_text.isJsonNumber(s) and std.mem.indexOfAny(u8, s, ".eE") == null;
+}
+
+/// null matches no type here: the callers decide it.
 fn jsonTypeMatches(v: std.json.Value, want: []const u8) bool {
-    if (v == .null) return true; // an explicit null satisfies any optional field
     if (std.mem.eql(u8, want, "boolean")) return v == .bool;
-    if (std.mem.eql(u8, want, "integer")) return v == .integer or v == .number_string;
+    if (std.mem.eql(u8, want, "integer")) return v == .integer or (v == .number_string and isIntegerText(v.number_string));
     if (std.mem.eql(u8, want, "number")) return v == .integer or v == .float or v == .number_string;
     if (std.mem.eql(u8, want, "string")) return v == .string;
     if (std.mem.eql(u8, want, "array")) return v == .array;
@@ -239,7 +273,8 @@ fn jsonTypeMatches(v: std.json.Value, want: []const u8) bool {
 /// JSON type. This is the invariant strict clients (Claude Code, pi, opencode)
 /// enforce and reject on; the format corpus asserts it universally so a new
 /// entry in any family is covered without a bespoke assertion. Undeclared keys
-/// and unmodelled types constrain nothing.
+/// and unmodelled types constrain nothing. null satisfies an optional field of
+/// any type but a string that does not allow it: that null was the text `null`.
 pub fn toolCallConformsToSchema(
     allocator: std.mem.Allocator,
     call: ParsedToolCall,
@@ -247,7 +282,7 @@ pub fn toolCallConformsToSchema(
 ) bool {
     var tools = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
     defer tools.deinit();
-    const props = toolPropertiesFor(tools.value, call.name) orelse return true;
+    const props = toolPropertiesFor(toolList(tools.value), call.name) orelse return true;
 
     var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch return true;
     defer parsed.deinit();
@@ -257,6 +292,10 @@ pub fn toolCallConformsToSchema(
     while (it.next()) |entry| {
         const prop = props.get(entry.key_ptr.*) orelse continue;
         const want = declaredJsonType(prop) orelse continue;
+        if (entry.value_ptr.* == .null) {
+            if (std.mem.eql(u8, want, "string") and !allowsNull(prop)) return false;
+            continue;
+        }
         if (!jsonTypeMatches(entry.value_ptr.*, want)) return false;
     }
     return true;
@@ -275,7 +314,7 @@ pub fn requiredParamIsBuried(
 ) bool {
     var tools = json_text.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return false;
     defer tools.deinit();
-    const params = toolParametersFor(tools.value, call.name) orelse return false;
+    const params = toolParametersFor(toolList(tools.value), call.name) orelse return false;
     const props_v = params.get("properties") orelse return false;
     const required_v = params.get("required") orelse return false;
     if (props_v != .object or required_v != .array) return false;
@@ -313,7 +352,8 @@ pub fn requiredParamIsBuried(
 /// Strict clients (Claude Code, pi, opencode) reject both and the model, which
 /// cannot see its own serialized request, loops forever "fixing" a value that
 /// was already correct. The tool schema is the only disambiguator, and it is
-/// already threaded to every parse site as `tools_json`.
+/// already threaded to every parse site as `tools_json`. Text between tags has its
+/// type already (`arg_type.fromText`); this step is for the JSON the model wrote.
 ///
 /// Contract: only where the schema declares a type, and only when the spelling
 /// is unambiguous. An undecidable value is left alone so the client's
@@ -337,7 +377,7 @@ pub fn coerceToolArgsToSchema(
     if (tools.value != .array) return;
 
     for (calls) |*call| {
-        const props = toolPropertiesFor(tools.value, call.name) orelse continue;
+        const props = toolPropertiesFor(tools.value.array.items, call.name) orelse continue;
 
         // Numbers stay as their source text: a string param spelled `0.30` must not come back as `0.3`.
         var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{ .parse_numbers = false }) catch continue;
@@ -391,6 +431,7 @@ fn jsonScalarEql(a: std.json.Value, b: std.json.Value) bool {
     return switch (a) {
         .string => |s| b == .string and std.mem.eql(u8, s, b.string),
         .integer => |i| b == .integer and i == b.integer,
+        .number_string => |s| b == .number_string and std.mem.eql(u8, s, b.number_string),
         .bool => |x| b == .bool and x == b.bool,
         else => false,
     };
@@ -471,13 +512,13 @@ pub fn hoistMisplacedRequiredParams(
     if (tools.value != .array) return;
 
     for (calls) |*call| {
-        const params = toolParametersFor(tools.value, call.name) orelse continue;
+        const params = toolParametersFor(tools.value.array.items, call.name) orelse continue;
         const props_v = params.get("properties") orelse continue;
         const required_v = params.get("required") orelse continue;
         if (props_v != .object or required_v != .array) continue;
         const props = props_v.object;
 
-        var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{}) catch continue;
+        var parsed = json_text.parseFromSlice(std.json.Value, allocator, call.arguments, .{ .parse_numbers = false }) catch continue;
         defer parsed.deinit();
         if (parsed.value != .object) continue;
 
