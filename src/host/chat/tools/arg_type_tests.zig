@@ -9,7 +9,9 @@ const schema = @import("schema.zig");
 const TOOLS =
     \\[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{
     \\  "s":{"type":"string"},"sn":{"type":["string","null"]},"in":{"type":["integer","null"]},"i":{"type":"integer"},
-    \\  "n":{"type":"number"},"b":{"type":"boolean"},"a":{"type":"array"},"o":{"type":"object"}}}}}]
+    \\  "n":{"type":"number"},"b":{"type":"boolean"},"a":{"type":"array"},"o":{"type":"object"},
+    \\  "si":{"type":["string","integer"]},"is":{"type":["integer","string"]},"sb":{"type":["string","boolean"]},
+    \\  "sm":{"type":["string","number","null"]},"us":{"anyOf":[{"type":"integer"},{"type":"string"}]}}}}}]
 ;
 
 /// A call of `f` with one argument: `open`, the key, `mid`, the value, `close` (`KEY` in `close` is the key).
@@ -43,6 +45,14 @@ const values = [_]Value{
     .{ .key = "b", .text = "False", .want = "false" },
     .{ .key = "a", .text = "[1.10, \"x\"]", .want = "[1.10,\"x\"]" },
     .{ .key = "o", .text = "{\"k\": 0.30}", .want = "{\"k\":0.30}" },
+    // Where a string is allowed beside another type, the text is valid as it is; only a bare null can be the null.
+    .{ .key = "si", .text = "3", .want = "\"3\"" },
+    .{ .key = "is", .text = "3", .want = "\"3\"" },
+    .{ .key = "us", .text = "3", .want = "\"3\"" },
+    .{ .key = "si", .text = "null", .want = "\"null\"" },
+    .{ .key = "sb", .text = "true", .want = "\"true\"" },
+    .{ .key = "sm", .text = "0.30", .want = "\"0.30\"" },
+    .{ .key = "sm", .text = "null", .want = "null" },
     // The same values in quotes. Only a declared string keeps them.
     .{ .key = "s", .text = "\"[1]\"", .want = "\"\\\"[1]\\\"\"" },
     .{ .key = "a", .text = "\"[1.10]\"", .want = "[1.10]" },

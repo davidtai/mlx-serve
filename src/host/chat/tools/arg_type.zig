@@ -38,8 +38,9 @@ pub fn fromText(
 ) std.mem.Allocator.Error!std.json.Value {
     const word = std.mem.trim(u8, raw, " \t\r\n");
     const is_null = std.mem.eql(u8, word, "null");
-    if (declared.property(tool, key)) |prop| {
-        if (is_null and schema.allowsNull(prop)) return .null;
+    const property = declared.property(tool, key);
+    if (property) |prop| {
+        if (is_null and schema.allows(prop, "null")) return .null;
         if (schema.declaredJsonType(prop)) |want| {
             if (std.mem.eql(u8, want, "string")) return .{ .string = raw };
             if (schema.isModelledType(want)) {
@@ -56,10 +57,19 @@ pub fn fromText(
             }
         }
     }
+    const value = try guessed(arena, raw, word, guess);
+    // Where a string is allowed beside other types, `3`, `true` and `null` are valid as the text that they are.
+    return switch (value) {
+        .null, .bool, .number_string => if (property != null and schema.allows(property.?, "string")) .{ .string = raw } else value,
+        else => value,
+    };
+}
+
+fn guessed(arena: std.mem.Allocator, raw: []const u8, word: []const u8, guess: Guess) std.mem.Allocator.Error!std.json.Value {
     switch (guess) {
         .text => return .{ .string = raw },
         .literal => {
-            if (is_null) return .null;
+            if (std.mem.eql(u8, word, "null")) return .null;
             if (std.mem.eql(u8, word, "true")) return .{ .bool = true };
             if (std.mem.eql(u8, word, "false")) return .{ .bool = false };
             return if (json_text.isJsonNumber(word)) .{ .number_string = word } else .{ .string = raw };

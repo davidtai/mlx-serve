@@ -56,20 +56,20 @@ pub fn isModelledType(want: []const u8) bool {
     return isScalarJsonType(want) or std.mem.eql(u8, want, "array") or std.mem.eql(u8, want, "object");
 }
 
-/// Does the property declare null as one of its types (in `"type"`, else in `oneOf`/`anyOf`)?
-pub fn allowsNull(prop: std.json.Value) bool {
+/// Does the property declare `want` as one of its types (in `"type"`, else in `oneOf`/`anyOf`)?
+pub fn allows(prop: std.json.Value, want: []const u8) bool {
     if (prop != .object) return false;
     if (prop.object.get("type")) |t| switch (t) {
-        .string => |s| return std.mem.eql(u8, s, "null"),
+        .string => |s| return std.mem.eql(u8, s, want),
         .array => |arr| {
-            for (arr.items) |item| if (item == .string and std.mem.eql(u8, item.string, "null")) return true;
+            for (arr.items) |item| if (item == .string and std.mem.eql(u8, item.string, want)) return true;
             return false;
         },
         else => return false,
     };
     const branches = prop.object.get("oneOf") orelse prop.object.get("anyOf") orelse return false;
     if (branches != .array) return false;
-    for (branches.array.items) |b| if (allowsNull(b)) return true;
+    for (branches.array.items) |b| if (allows(b, want)) return true;
     return false;
 }
 
@@ -293,7 +293,7 @@ pub fn toolCallConformsToSchema(
         const prop = props.get(entry.key_ptr.*) orelse continue;
         const want = declaredJsonType(prop) orelse continue;
         if (entry.value_ptr.* == .null) {
-            if (std.mem.eql(u8, want, "string") and !allowsNull(prop)) return false;
+            if (std.mem.eql(u8, want, "string") and !allows(prop, "null")) return false;
             continue;
         }
         if (!jsonTypeMatches(entry.value_ptr.*, want)) return false;
