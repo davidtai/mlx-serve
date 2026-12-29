@@ -1,5 +1,5 @@
-//! The same argument text and the same declared type give the same value in every tag format, and numbers keep
-//! their digits (quicksilver #2057).
+//! Argument text that fits its declared type gives the same value in every tag format, and numbers keep their digits
+//! (quicksilver #2057). For JSON text of another type see `arg_type.zig`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -9,7 +9,9 @@ const schema = @import("schema.zig");
 const TOOLS =
     \\[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{
     \\  "s":{"type":"string"},"sn":{"type":["string","null"]},"in":{"type":["integer","null"]},"i":{"type":"integer"},
-    \\  "n":{"type":"number"},"b":{"type":"boolean"},"a":{"type":"array"},"o":{"type":"object"}}}}}]
+    \\  "n":{"type":"number"},"b":{"type":"boolean"},"a":{"type":"array"},"o":{"type":"object"},
+    \\  "si":{"type":["string","integer"]},"is":{"type":["integer","string"]},"sb":{"type":["string","boolean"]},
+    \\  "sm":{"type":["string","number","null"]},"us":{"anyOf":[{"type":"integer"},{"type":"string"}]}}}}}]
 ;
 
 /// A call of `f` with one argument: `open`, the key, `mid`, the value, `close` (`KEY` in `close` is the key).
@@ -43,6 +45,28 @@ const values = [_]Value{
     .{ .key = "b", .text = "False", .want = "false" },
     .{ .key = "a", .text = "[1.10, \"x\"]", .want = "[1.10,\"x\"]" },
     .{ .key = "o", .text = "{\"k\": 0.30}", .want = "{\"k\":0.30}" },
+    // Where a string is allowed beside another type, the text is valid as it is; only a bare null can be the null.
+    .{ .key = "si", .text = "3", .want = "\"3\"" },
+    .{ .key = "is", .text = "3", .want = "\"3\"" },
+    .{ .key = "us", .text = "3", .want = "\"3\"" },
+    .{ .key = "si", .text = "null", .want = "\"null\"" },
+    .{ .key = "sb", .text = "true", .want = "\"true\"" },
+    .{ .key = "sm", .text = "0.30", .want = "\"0.30\"" },
+    .{ .key = "sm", .text = "null", .want = "null" },
+    // The same values in quotes. Only a declared string keeps them.
+    .{ .key = "s", .text = "\"[1]\"", .want = "\"\\\"[1]\\\"\"" },
+    .{ .key = "a", .text = "\"[1.10]\"", .want = "[1.10]" },
+    .{ .key = "a", .text = "\"[\\\"x\\\"]\"", .want = "[\"x\"]" },
+    .{ .key = "o", .text = "\"{\\\"k\\\":0.30}\"", .want = "{\"k\":0.30}" },
+    .{ .key = "i", .text = "\"12345678901234567890\"", .want = "12345678901234567890" },
+    .{ .key = "n", .text = " \"0.30\" ", .want = "0.30" },
+    .{ .key = "b", .text = "\"true\"", .want = "true" },
+    // A null in quotes is never the JSON null, and text that does not fit stays text. A second pair of quotes is content.
+    .{ .key = "in", .text = "\"null\"", .want = "\"null\"" },
+    .{ .key = "i", .text = "\"many\"", .want = "\"many\"" },
+    .{ .key = "i", .text = "\"3", .want = "\"\\\"3\"" },
+    .{ .key = "a", .text = "\"a\", \"b\"", .want = "\"\\\"a\\\", \\\"b\\\"\"" },
+    .{ .key = "a", .text = "\"\\\"[1]\\\"\"", .want = "\"\\\"[1]\\\"\"" },
 };
 
 fn freeCalls(calls: []parse.ParsedToolCall) void {
@@ -72,6 +96,14 @@ test "tool arguments: one text and one declared type give one value in every tag
         std.debug.print("\n[{s}] {s}: got {s}, then {s}, expected {s}\n", .{ f.label, text, parsed, calls[0].arguments, want });
     };
     try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "tool arguments: a list in quotes that is too deep makes the ATEM call unreadable" {
+    const open = "<atem:invoke name=\"f\"><atem:parameter name=\"a\">\"";
+    const close = "\"</atem:parameter></atem:invoke>";
+    const calls = (try parse.parseToolCallsFor(testing.allocator, open ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++ close, true, TOOLS)) orelse return error.NoCall;
+    defer freeCalls(calls);
+    try testing.expectEqual(parse.ReadStatus.unreadable, calls[0].read);
 }
 
 test "tool arguments: a quoted null stays text and a JSON null stays null, also where the schema allows both" {

@@ -6,7 +6,8 @@ const json_text = @import("../../../sdk/util/json_text.zig");
 const schema = @import("schema.zig");
 const testing = std.testing;
 
-/// The tools of the request. Without them, or with autocorrect off, the dialect's guess stands.
+/// The tools of the request. Without them, with autocorrect off, or if the text does not fit the declared type, the
+/// dialect's guess stands.
 pub const Declared = struct {
     tools: []const std.json.Value = &.{},
 
@@ -37,24 +38,38 @@ pub fn fromText(
 ) std.mem.Allocator.Error!std.json.Value {
     const word = std.mem.trim(u8, raw, " \t\r\n");
     const is_null = std.mem.eql(u8, word, "null");
-    if (declared.property(tool, key)) |prop| {
-        if (is_null and schema.allowsNull(prop)) return .null;
+    const property = declared.property(tool, key);
+    if (property) |prop| {
+        if (is_null and schema.allows(prop, "null")) return .null;
         if (schema.declaredJsonType(prop)) |want| {
             if (std.mem.eql(u8, want, "string")) return .{ .string = raw };
             if (schema.isModelledType(want)) {
                 if (is_null) return .null;
+                const inner = try unquoted(arena, word);
+                const text = std.mem.trim(u8, inner orelse word, " \t\r\n");
                 const is_number = std.mem.eql(u8, want, "integer") or std.mem.eql(u8, want, "number");
-                if (is_number and json_text.isJsonNumber(word)) return .{ .number_string = word };
+                if (is_number and json_text.isJsonNumber(text)) return .{ .number_string = text };
                 // The arena owns the documents behind a container.
                 var docs: std.ArrayList(std.json.Parsed(std.json.Value)) = .empty;
-                return try schema.coerceValueToType(arena, .{ .string = word }, want, &docs) orelse .{ .string = raw };
+                if (try schema.coerceValueToType(arena, .{ .string = text }, want, &docs)) |v| return v;
+                if (inner) |content| return .{ .string = content };
+                // Nothing of the declared type: the dialect's guess stands.
             }
         }
     }
+    const value = try guessed(arena, raw, word, guess);
+    // Where a string is allowed beside other types, `3`, `true` and `null` are valid as the text that they are.
+    return switch (value) {
+        .null, .bool, .number_string => if (property != null and schema.allows(property.?, "string")) .{ .string = raw } else value,
+        else => value,
+    };
+}
+
+fn guessed(arena: std.mem.Allocator, raw: []const u8, word: []const u8, guess: Guess) std.mem.Allocator.Error!std.json.Value {
     switch (guess) {
         .text => return .{ .string = raw },
         .literal => {
-            if (is_null) return .null;
+            if (std.mem.eql(u8, word, "null")) return .null;
             if (std.mem.eql(u8, word, "true")) return .{ .bool = true };
             if (std.mem.eql(u8, word, "false")) return .{ .bool = false };
             return if (json_text.isJsonNumber(word)) .{ .number_string = word } else .{ .string = raw };
@@ -70,6 +85,16 @@ pub fn fromText(
             else => .{ .string = raw },
         },
     }
+}
+
+/// The content of `word` if it is one complete JSON string. Models put quotes around a value of another type, too:
+/// `"[1]"` for an array, `"3"` for an integer.
+fn unquoted(arena: std.mem.Allocator, word: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (word.len < 2 or word[0] != '"' or word[word.len - 1] != '"') return null;
+    return json_text.parseFromSliceLeaky([]const u8, arena, word, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
 }
 
 /// `fromText` as JSON behind `out`.
@@ -126,6 +151,28 @@ test "arg_type: the declared type decides, not the spelling and not the dialect"
             return err;
         };
     };
+}
+
+test "arg_type: text that does not fit the declared type keeps the dialect's guess" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const declared: Declared = .{ .tools = try std.json.parseFromSliceLeaky([]const std.json.Value, arena,
+        \\[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{
+        \\  "i":{"type":"integer"},"a":{"type":"array"}}}}}]
+    , .{}) };
+    const cases = [_]struct { key: []const u8, raw: []const u8, literal: []const u8, json: []const u8, text: []const u8 }{
+        .{ .key = "i", .raw = "true", .literal = "true", .json = "true", .text = "\"true\"" },
+        .{ .key = "a", .raw = "{\"k\":1}", .literal = "\"{\\\"k\\\":1}\"", .json = "{\"k\":1}", .text = "\"{\\\"k\\\":1}\"" },
+        .{ .key = "a", .raw = "3", .literal = "3", .json = "3", .text = "\"3\"" },
+        .{ .key = "i", .raw = "\"true\"", .literal = "\"true\"", .json = "\"true\"", .text = "\"true\"" },
+    };
+    for (cases) |c| {
+        inline for (.{ .literal, .json, .text }) |guess| {
+            const got = try std.json.Stringify.valueAlloc(arena, try fromText(arena, c.raw, declared, "f", c.key, guess), .{});
+            try testing.expectEqualStrings(@field(c, @tagName(guess)), got);
+        }
+    }
 }
 
 test "arg_type: without a declared type each dialect keeps its guess" {
