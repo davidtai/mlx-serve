@@ -37,7 +37,8 @@ pub fn isolatedRunsPreTokenize(allocator: std.mem.Allocator, text: []const u8, s
 
 fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
     return switch (style) {
-        .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
+        .gpt2 => gpt2PreTokenize(allocator, text, digit_group, .punct, words),
+        .gpt2_marks => gpt2PreTokenize(allocator, text, digit_group, .punct_no_mark, words),
         .llama3 => casedPreTokenize(allocator, text, .llama3, words),
         .cased => casedPreTokenize(allocator, text, .cased, words),
         .tekken => tekkenPreTokenize(allocator, text, words),
@@ -74,7 +75,9 @@ fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: Pret
 /// feeding a {1,3}-trained model per-digit pre-tokens puts every number
 /// off-distribution (the echo-precision slip class: `1o` for `10`, split
 /// digits, o-for-0 near-ties).
-pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
+/// `punct_run`: how pattern 4's run continues. `.punct_no_mark` is the `\p{M}` spelling above;
+/// `.punct` is `[^\s\p{L}\p{N}]+` (Llama-3, DeepSeek), whose run takes marks in.
+pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, comptime punct_run: RunKind, words: *std.ArrayList([]const u8)) !void {
     var i: usize = 0;
     while (i < text.len) {
         const start = i;
@@ -124,7 +127,7 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
         // ── Pattern 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` ──
         // Optional 1 space + 1+ chars that are NOT whitespace, NOT letter,
         // NOT mark, NOT digit (i.e. punctuation/symbols), then optional \r\n.
-        if (matchOptionalSpaceAndPunct(text, i)) |new_i| {
+        if (matchOptionalSpaceAndPunct(punct_run, text, i)) |new_i| {
             i = new_i;
             try words.append(allocator, try allocator.dupe(u8, text[start..i]));
             continue;
@@ -506,7 +509,7 @@ fn matchOptionalNonLnnAndLetters(text: []const u8, start: usize) ?usize {
 /// 1+ punct/symbol codepoints, then optional \r\n run. Returns end position
 /// or null. The optional space MUST be exactly the byte ' ' (0x20), not
 /// any other whitespace — matches Qwen's tokenizer.json regex literal.
-fn matchOptionalSpaceAndPunct(text: []const u8, start: usize) ?usize {
+fn matchOptionalSpaceAndPunct(comptime punct_run: RunKind, text: []const u8, start: usize) ?usize {
     if (start >= text.len) return null;
     var p_start: usize = start;
     if (text[start] == ' ') p_start = start + 1;
@@ -515,7 +518,7 @@ fn matchOptionalSpaceAndPunct(text: []const u8, start: usize) ?usize {
     // Must be NOT whitespace, NOT letter, NOT mark, NOT digit.
     if (wsAt(text, p_start) or wordAt(text, p_start) or numAt(text, p_start)) return null;
 
-    var i: usize = scanRunEnd(.punct, text, p_start + cpLenAt(text, p_start));
+    var i: usize = scanRunEnd(punct_run, text, p_start + cpLenAt(text, p_start));
     // Optional trailing \r\n.
     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
     return i;
@@ -714,7 +717,7 @@ inline fn asciiPrintableMask(v: Vec16) Mask16 {
     return maskOf(v >= @as(Vec16, @splat('!'))) & maskOf(v <= @as(Vec16, @splat('~')));
 }
 
-const RunKind = enum { word, ws, upper, lower, punct, strict_punct };
+const RunKind = enum { word, ws, upper, lower, punct, punct_no_mark, strict_punct };
 
 /// End of a contiguous `kind` run starting at `start` (16-byte ASCII SIMD fast path).
 fn scanRunEnd(comptime kind: RunKind, text: []const u8, start: usize) usize {
@@ -727,7 +730,7 @@ fn scanRunEnd(comptime kind: RunKind, text: []const u8, start: usize) usize {
             .ws => asciiWsMask(v),
             .upper => asciiUpperMask(v),
             .lower => asciiLowerMask(v),
-            .punct => ~(asciiWsMask(v) | asciiDigitMask(v) | asciiAlphaMask(v)),
+            .punct, .punct_no_mark => ~(asciiWsMask(v) | asciiDigitMask(v) | asciiAlphaMask(v)),
             .strict_punct => asciiPrintableMask(v) & ~(asciiDigitMask(v) | asciiAlphaMask(v)),
         };
         if (m == 0xFFFF) {
@@ -743,6 +746,7 @@ fn scanRunEnd(comptime kind: RunKind, text: []const u8, start: usize) usize {
             .upper => llama3UpperAt(text, i),
             .lower => llama3LowerAt(text, i),
             .punct => punctAt(text, i, false),
+            .punct_no_mark => punctAt(text, i, false) and !wordAt(text, i),
             .strict_punct => punctAt(text, i, true),
         };
         if (!match) break;
@@ -1088,7 +1092,7 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
     }
 
     // 2. Every SIMD RunKind matches a pure scalar codepoint scan across 16-byte boundaries and UTF-8.
-    const kinds = [_]RunKind{ .word, .ws, .upper, .lower, .punct, .strict_punct };
+    const kinds = [_]RunKind{ .word, .ws, .upper, .lower, .punct, .punct_no_mark, .strict_punct };
     const fills = [_]u8{ 'a', 'Z', '!', ' ', '\t', 0x01 };
     const tails = [_]u8{ 'a', 'Z', '!', ' ', '\n', '\'', '0', 0x00, 0x7f, 0xC3, 0xE4 };
     for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 49 }) |n| {
@@ -1107,6 +1111,7 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
                             .upper => llama3UpperClass(c.cp),
                             .lower => llama3LowerClass(c.cp),
                             .punct => isPunctClass(c.cp, false),
+                            .punct_no_mark => isPunctClass(c.cp, false) and !isMark(c.cp),
                             .strict_punct => isPunctClass(c.cp, true),
                         };
                         if (!ok) break;
