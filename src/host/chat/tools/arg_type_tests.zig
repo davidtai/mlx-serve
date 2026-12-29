@@ -1,5 +1,5 @@
-//! The same argument text and the same declared type give the same value in every tag format, and numbers keep
-//! their digits (quicksilver #2057).
+//! Argument text that fits its declared type gives the same value in every tag format, and numbers keep their digits
+//! (quicksilver #2057). For JSON text of another type see `arg_type.zig`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -43,6 +43,20 @@ const values = [_]Value{
     .{ .key = "b", .text = "False", .want = "false" },
     .{ .key = "a", .text = "[1.10, \"x\"]", .want = "[1.10,\"x\"]" },
     .{ .key = "o", .text = "{\"k\": 0.30}", .want = "{\"k\":0.30}" },
+    // The same values in quotes. Only a declared string keeps them.
+    .{ .key = "s", .text = "\"[1]\"", .want = "\"\\\"[1]\\\"\"" },
+    .{ .key = "a", .text = "\"[1.10]\"", .want = "[1.10]" },
+    .{ .key = "a", .text = "\"[\\\"x\\\"]\"", .want = "[\"x\"]" },
+    .{ .key = "o", .text = "\"{\\\"k\\\":0.30}\"", .want = "{\"k\":0.30}" },
+    .{ .key = "i", .text = "\"12345678901234567890\"", .want = "12345678901234567890" },
+    .{ .key = "n", .text = " \"0.30\" ", .want = "0.30" },
+    .{ .key = "b", .text = "\"true\"", .want = "true" },
+    // A null in quotes is never the JSON null, and text that does not fit stays text. A second pair of quotes is content.
+    .{ .key = "in", .text = "\"null\"", .want = "\"null\"" },
+    .{ .key = "i", .text = "\"many\"", .want = "\"many\"" },
+    .{ .key = "i", .text = "\"3", .want = "\"\\\"3\"" },
+    .{ .key = "a", .text = "\"a\", \"b\"", .want = "\"\\\"a\\\", \\\"b\\\"\"" },
+    .{ .key = "a", .text = "\"\\\"[1]\\\"\"", .want = "\"\\\"[1]\\\"\"" },
 };
 
 fn freeCalls(calls: []parse.ParsedToolCall) void {
@@ -72,6 +86,14 @@ test "tool arguments: one text and one declared type give one value in every tag
         std.debug.print("\n[{s}] {s}: got {s}, then {s}, expected {s}\n", .{ f.label, text, parsed, calls[0].arguments, want });
     };
     try testing.expectEqual(@as(u32, 0), failed);
+}
+
+test "tool arguments: a list in quotes that is too deep makes the ATEM call unreadable" {
+    const open = "<atem:invoke name=\"f\"><atem:parameter name=\"a\">\"";
+    const close = "\"</atem:parameter></atem:invoke>";
+    const calls = (try parse.parseToolCallsFor(testing.allocator, open ++ @as([300]u8, @splat('[')) ++ @as([300]u8, @splat(']')) ++ close, true, TOOLS)) orelse return error.NoCall;
+    defer freeCalls(calls);
+    try testing.expectEqual(parse.ReadStatus.unreadable, calls[0].read);
 }
 
 test "tool arguments: a quoted null stays text and a JSON null stays null, also where the schema allows both" {
