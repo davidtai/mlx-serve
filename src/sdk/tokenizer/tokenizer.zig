@@ -122,7 +122,8 @@ fn isFullwidthBarTag(bytes: []const u8) bool {
 /// `.llama3` is Muse-Glimmer's CASED Llama-3 variant; the plain Llama-3 regex is `.gpt2`.
 /// `.cased` is Flint's: the same word branches, a punctuation tail of newlines only (no `/`).
 /// `.tekken` is Mistral Tekken v15: cased words without English contractions, right-to-left 3-digit grouping.
-pub const PretokStyle = enum { gpt2, llama3, cased, tekken };
+/// `.gpt2_marks` is Qwen3.5's regex: `.gpt2`, but a punctuation run ends at a combining mark.
+pub const PretokStyle = enum { gpt2, llama3, cased, tekken, gpt2_marks };
 
 /// Runs that a tokenizer.json Split entry of their own isolates before the main regex runs (DeepSeek-V4,
 /// Hunyuan, Spark-X2.5): `digits` = `\p{N}{1,3}`, `cjk` = their CJK class, U+4E00-9FA5 and U+3040-30FF.

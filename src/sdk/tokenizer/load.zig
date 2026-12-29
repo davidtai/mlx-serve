@@ -708,12 +708,12 @@ fn isIndividualDigitsRule(node: std.json.Value) bool {
 /// echoed "8 4" — the DSV4 echo-precision class on a new spelling).
 pub fn pretokStyleFromPreTokenizer(pt: std.json.Value) PretokStyle {
     if (pt != .object) return .gpt2;
-    if (casedStyleOf(pt)) |style| return style;
+    if (splitStyleOf(pt)) |style| return style;
     if (pt.object.get("pretokenizers")) |list| {
         if (list == .array) {
             for (list.array.items) |sub| {
                 if (sub != .object) continue;
-                if (casedStyleOf(sub)) |style| return style;
+                if (splitStyleOf(sub)) |style| return style;
             }
         }
     }
@@ -736,10 +736,10 @@ pub fn isolatedRunsFromPreTokenizer(pt: std.json.Value) IsolatedRuns {
     return runs;
 }
 
-fn casedStyleOf(node: std.json.Value) ?PretokStyle {
+fn splitStyleOf(node: std.json.Value) ?PretokStyle {
     const rx = splitRegexOf(node) orelse return null;
-    if (!llama3StyleFromSplitRegex(rx)) return null;
-    return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null) .llama3 else .cased;
+    if (llama3StyleFromSplitRegex(rx)) return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null) .llama3 else .cased;
+    return if (std.mem.indexOf(u8, rx, "[^\\s\\p{L}\\p{M}\\p{N}]+") != null) .gpt2_marks else null;
 }
 
 /// The cased grammar (Muse; Flint, whose digits are a Split of their own): the plain Llama-3

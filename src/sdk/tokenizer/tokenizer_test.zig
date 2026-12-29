@@ -522,7 +522,7 @@ fn expectPreTokensG(allocator: std.mem.Allocator, input: []const u8, digit_group
         for (words.items) |w| allocator.free(w);
         words.deinit(allocator);
     }
-    try gpt2PreTokenize(allocator, input, digit_group, &words);
+    try gpt2PreTokenize(allocator, input, digit_group, .punct, &words);
     if (words.items.len != expected.len) {
         std.debug.print("\n  pre-tokenize on {s}: got {d} words, expected {d}\n", .{
             input, words.items.len, expected.len,
@@ -1695,6 +1695,43 @@ test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common
     try expectPreTokens(a, "\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}", &.{"\u{e2a}\u{e27}\u{e31}\u{e2a}\u{e14}\u{e35}"});
     try expectPreTokens(a, "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}\u{964}", &.{ "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}", "\u{964}" });
     try expectPreTokens(a, "\u{645}\u{631}\u{62d}\u{628}\u{627}\u{61f}", &.{ "\u{645}\u{631}\u{62d}\u{628}\u{627}", "\u{61f}" });
+}
+
+test "a punctuation run ends at a combining mark only where the split regex excludes \\p{M}" {
+    // Bar: the pre-tokens each regex gives. Qwen3.5 spells the class `[^\s\p{L}\p{M}\p{N}]+`,
+    // Llama-3 `[^\s\p{L}\p{N}]+`; the 18-character run crosses the 16-byte ASCII scan.
+    const a = testing.allocator;
+    const qwen35 =
+        \\{"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false}
+    ;
+    const llama3 =
+        \\{"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated", "invert": false}
+    ;
+    const cases = [_]struct { pre: []const u8, in: []const u8, want: []const []const u8 }{
+        .{ .pre = qwen35, .in = "])\u{64e}\u{628}", .want = &.{ "])", "\u{64e}\u{628}" } },
+        .{ .pre = qwen35, .in = " //\u{e31}\u{e01}", .want = &.{ " //", "\u{e31}\u{e01}" } },
+        .{ .pre = qwen35, .in = "!!!!!!!!!!!!!!!!!!\u{93e}", .want = &.{ "!!!!!!!!!!!!!!!!!!", "\u{93e}" } },
+        .{ .pre = qwen35, .in = "\u{2014}\u{2014}\u{301}.", .want = &.{ "\u{2014}\u{2014}", "\u{301}", "." } },
+        .{ .pre = llama3, .in = "])\u{64e}\u{628}", .want = &.{ "])\u{64e}", "\u{628}" } },
+        .{ .pre = llama3, .in = " //\u{e31}\u{e01}", .want = &.{ " //\u{e31}", "\u{e01}" } },
+        // U+FE0F, the emoji selector, is a mark.
+        .{ .pre = qwen35, .in = "a \u{26a0}\u{fe0f} b", .want = &.{ "a", " \u{26a0}", "\u{fe0f}", " b" } },
+        .{ .pre = llama3, .in = "a \u{26a0}\u{fe0f} b", .want = &.{ "a", " \u{26a0}\u{fe0f}", " b" } },
+        .{ .pre = qwen35, .in = " +=\n\u{2705}!", .want = &.{ " +=\n", "\u{2705}!" } },
+        .{ .pre = llama3, .in = " +=\n\u{2705}!", .want = &.{ " +=\n", "\u{2705}!" } },
+    };
+    for (cases) |c| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, c.pre, .{});
+        defer parsed.deinit();
+        var words: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (words.items) |w| a.free(w);
+            words.deinit(a);
+        }
+        try isolatedRunsPreTokenize(a, c.in, pretokStyleFromPreTokenizer(parsed.value), 1, .{}, &words);
+        try testing.expectEqual(c.want.len, words.items.len);
+        for (c.want, words.items) |w, got| try testing.expectEqualStrings(w, got);
+    }
 }
 
 test "parseTokenizerContent packs strings into string_slab and frees the JSON DOM" {
